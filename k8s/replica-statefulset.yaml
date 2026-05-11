@@ -1,0 +1,230 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: llm-replica
+spec:
+  serviceName: llm-replica
+  replicas: 2
+  selector:
+    matchLabels:
+      app: llm-replica
+  template:
+    metadata:
+      labels:
+        app: llm-replica
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/actuator/prometheus"
+        prometheus.io/port: "8081"
+    spec:
+      affinity:
+        podAntiAffinity:
+          # Prefer to land on a node that has no other llm-replica pod.
+          # Soft (preferredDuringScheduling) so HPA can still exceed 2 replicas
+          # when both nodes are already occupied — it just accepts the co-location.
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: llm-replica
+                topologyKey: kubernetes.io/hostname
+      # Download the GGUF model once into a shared PVC before any container starts.
+      # The model file is checked before downloading so pod restarts are instant.
+      initContainers:
+        - name: download-model
+          image: alpine:latest
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              if [ -f /models/model.gguf ]; then
+                echo "Model already cached — skipping download."
+                exit 0
+              fi
+              apk add --no-cache wget
+              echo "Downloading qwen2.5-0.5b-instruct-q4_k_m.gguf (~400 MB)..."
+              wget -O /models/model.gguf \
+                "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+              echo "Model ready."
+          volumeMounts:
+            - name: ollama-models
+              mountPath: /models
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "250m"
+
+      containers:
+        # ── llama.cpp server — gives us real KV-cache slot control ──────────
+        #
+        # Key flags:
+        #   --parallel 4        → 4 independent KV-cache slots
+        #   --cont-batching     → continuous batching for concurrent requests
+        #   -c 2048             → context window per slot (KV cache depth)
+        #   --cache-type-k q8_0 → quantised KV cache: half the memory, same quality
+        #   -n -1               → no global token limit (controlled per-request)
+        #
+        # API used by replica-sim:
+        #   POST /completion { prompt, n_predict, cache_prompt:true, id_slot, stream }
+        #   Response: { content, tokens_cached, timings.{prompt_ms, predicted_ms} }
+        #
+        - name: llama-server
+          image: DOCKER_USER/llm-llama-server:latest
+          imagePullPolicy: Always
+          command:
+            - /usr/local/bin/llama-server
+            - -m
+            - /models/model.gguf
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "8080"
+            - --parallel
+            - "2"
+            - --cont-batching
+            - -c
+            - "8192"
+            - --cache-type-k
+            - q8_0
+            - -n
+            - "-1"
+            - --threads
+            - "2"
+          ports:
+            - containerPort: 8080
+          volumeMounts:
+            - name: ollama-models
+              mountPath: /models
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+
+        # ── replica-sim — KV-slot scheduler + self-registration ─────────────
+        - name: replica
+          image: DOCKER_USER/llm-replica:latest
+          ports:
+            - containerPort: 8081
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: REPLICA_PORT
+              value: "8081"
+            - name: LLAMA_URL
+              value: "http://localhost:8080"    # llama.cpp server on same pod
+            - name: LLAMA_NUM_SLOTS
+              value: "2"                        # must match --parallel above
+            - name: KV_EVICTION_POLICY
+              value: "knapsack"
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: "kafka-0.kafka:9092"
+            - name: KAFKA_ENABLED
+              value: "true"
+            - name: MAX_QUEUE_SIZE
+              value: "500"
+            - name: MAX_CONCURRENT
+              value: "8"
+            - name: ROUTER_URL
+              value: "http://llm-router:8080"
+          command:
+            - sh
+            - -c
+            - |
+              export REPLICA_ID="${POD_NAME}"
+              export REPLICA_SELF_URL="http://${POD_IP}:8081"
+              export KAFKA_PARTITION="${POD_NAME##*-}"
+              exec java -XX:+UseZGC -XX:+ZGenerational -Xms128m -Xmx512m \
+                -jar /app/app.jar
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8081
+            initialDelaySeconds: 30
+            periodSeconds: 10
+
+      volumes: []
+
+  volumeClaimTemplates:
+    - metadata:
+        name: ollama-models
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-replica
+spec:
+  selector:
+    app: llm-replica
+  clusterIP: None
+  ports:
+    - port: 8081
+      targetPort: 8081
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: llm-replica-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: llm-replica
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 120

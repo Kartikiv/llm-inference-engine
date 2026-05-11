@@ -1,0 +1,3 @@
+# k8s profile — no static replicas; pods self-register via RegistrationService on startup
+router:
+  replicas: []

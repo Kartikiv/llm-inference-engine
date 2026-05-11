@@ -1,0 +1,22 @@
+FROM maven:3.9.9-eclipse-temurin-21 AS build
+WORKDIR /workspace
+
+COPY .mvn .mvn
+COPY mvnw pom.xml ./
+COPY router router
+COPY replica-sim replica-sim
+COPY load-tester load-tester
+RUN chmod +x mvnw && ./mvnw -q -pl replica-sim -am -DskipTests package
+
+FROM eclipse-temurin:21-jre-jammy
+WORKDIR /app
+COPY --from=build /workspace/replica-sim/target/replica-sim-0.0.1-SNAPSHOT.jar app.jar
+
+# REPLICA_ID, REPLICA_PORT, and LLAMA_URL are injected by the runtime.
+EXPOSE ${REPLICA_PORT:-8081}
+
+ENTRYPOINT ["java", \
+  "-XX:+UseZGC", \
+  "-XX:+ZGenerational", \
+  "-Xms128m", "-Xmx256m", \
+  "-jar", "/app/app.jar"]

@@ -1,0 +1,76 @@
+spring:
+  application:
+    name: llm-router
+  threads:
+    virtual:
+      enabled: true   # Project Loom: virtual threads for all web requests
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      properties:
+        spring.json.add.type.headers: "false"   # avoid cross-module class name issues
+    consumer:
+      group-id: router-response-group
+      auto-offset-reset: latest   # skip responses from before this router instance started
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: "*"
+        spring.json.use.type.headers: "false"
+        spring.json.value.default.type: com.example.router.model.InferenceResponse
+
+server:
+  port: 8080
+  tomcat:
+    threads:
+      max: 200        # Tomcat thread pool — virtual threads are lightweight so keep headroom
+
+router:
+  default-strategy: cache-affinity
+  request-timeout-ms: 180000
+  kafka:
+    enabled: false   # set true to use async Kafka path (requires Kafka running)
+
+  hedging:
+    enabled: true
+    multiplier: 1.5   # Fire hedge after 1.5 × ewmPrefillMs
+
+  admission:
+    max-queue-depth: 1000   # Total queued + active across all replicas
+    rate-limit-per-second: 200
+
+  circuit-breaker:
+    failure-rate-threshold: 95     # Only open after 95% failure — tolerates bursts without tripping
+    wait-duration-in-open-state-seconds: 5
+    sliding-window-size: 50        # Larger window so a short timeout burst doesn't open the breaker
+
+  replicas:
+    - id: replica-0
+      url: http://localhost:8081
+      slow: false
+    - id: replica-1
+      url: http://localhost:8082
+      slow: false
+    - id: replica-2
+      url: http://localhost:8083
+      slow: true     # Heterogeneous: 2× latency to make intelligent routing's advantage visible
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus,info,metrics
+  endpoint:
+    health:
+      show-details: always
+  prometheus:
+    metrics:
+      export:
+        enabled: true
+
+logging:
+  level:
+    com.example.router: INFO
+    root: WARN

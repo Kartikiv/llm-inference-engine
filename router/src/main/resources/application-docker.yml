@@ -1,0 +1,12 @@
+# Overrides for Docker Compose — replica hostnames use Docker service names
+router:
+  replicas:
+    - id: replica-0
+      url: http://replica-0:8081
+      slow: false
+    - id: replica-1
+      url: http://replica-1:8082
+      slow: false
+    - id: replica-2
+      url: http://replica-2:8083
+      slow: true

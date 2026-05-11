@@ -1,0 +1,86 @@
+package com.example.router.routing.strategies;
+
+import com.example.router.migration.MigrationDecisionEngine;
+import com.example.router.migration.MigrationDecisionEngine.MigrationDecision;
+import com.example.router.model.InferenceRequest;
+import com.example.router.replica.ReplicaState;
+import com.example.router.routing.AdaptiveWeightTuner;
+import com.example.router.routing.RoutingStrategy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.DoubleAdder;
+
+/**
+ * MELL-inspired routing strategy (Memory-Efficient LLM serving).
+ *
+ * Primary selection uses IntelligentStrategy's scoring formula (queue depth,
+ * prefill EWM, KV cache pressure, output tokens).  After selecting a primary,
+ * a cost-benefit check determines whether migrating the request to a less-loaded
+ * replica is cheaper than waiting in queue on the primary.
+ *
+ * With llama.cpp there is no cross-server KV tensor transfer API, so migration
+ * is implemented as transparent re-routing: the target re-prefills the prompt,
+ * potentially with partial savings from its own prefix-matched KV slot cache.
+ *
+ * Migration triggers when:
+ *   1. primary.slotUtilization > KV_HIGH_THRESHOLD (0.80)
+ *   2. A target with slotUtilization < KV_LOW_THRESHOLD (0.50) exists
+ *   3. estimatedQueueWait > estimatedReprefillCost on target
+ *
+ * Counters (migrationsEvaluated, migrationsExecuted, estimatedSavedMs) are
+ * exposed via GET /v1/admin/mell/stats for observability.
+ */
+public class MELLStrategy implements RoutingStrategy {
+
+    private static final Logger log = LoggerFactory.getLogger(MELLStrategy.class);
+
+    private final IntelligentStrategy baseStrategy;
+    private final MigrationDecisionEngine migrationEngine;
+
+    private final AtomicLong migrationsEvaluated = new AtomicLong(0);
+    private final AtomicLong migrationsExecuted  = new AtomicLong(0);
+    private final DoubleAdder estimatedSavedMs   = new DoubleAdder();
+
+    public MELLStrategy(AdaptiveWeightTuner weightTuner,
+                        MigrationDecisionEngine migrationEngine) {
+        this.baseStrategy    = new IntelligentStrategy(weightTuner);
+        this.migrationEngine = migrationEngine;
+    }
+
+    @Override
+    public String name() { return "mell"; }
+
+    @Override
+    public ReplicaState select(List<ReplicaState> replicas, InferenceRequest request) {
+        ReplicaState primary = baseStrategy.select(replicas, request);
+
+        MigrationDecision decision = migrationEngine.evaluate(primary, replicas, request);
+
+        if (decision.shouldMigrate()) {
+            migrationsEvaluated.incrementAndGet();
+            migrationsExecuted.incrementAndGet();
+            double saved = decision.stayCostMs() - decision.rerouteCostMs();
+            estimatedSavedMs.add(saved);
+            log.info("MELL migrate: {} → {} (stayCost={:.0f}ms migCost={:.0f}ms savedEst={:.0f}ms)",
+                    primary.getId(), decision.target().getId(),
+                    decision.stayCostMs(), decision.rerouteCostMs(), saved);
+            return decision.target();
+        }
+
+        if (decision.stayCostMs() > 0) {
+            // Evaluated but not worth migrating (no suitable target or cost was higher)
+            migrationsEvaluated.incrementAndGet();
+            log.debug("MELL no-migrate: {} (stayCost={:.0f}ms migCost={:.0f}ms)",
+                    primary.getId(), decision.stayCostMs(), decision.rerouteCostMs());
+        }
+
+        return primary;
+    }
+
+    public long getMigrationsEvaluated() { return migrationsEvaluated.get(); }
+    public long getMigrationsExecuted()  { return migrationsExecuted.get(); }
+    public double getEstimatedSavedMs()  { return estimatedSavedMs.sum(); }
+}

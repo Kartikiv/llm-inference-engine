@@ -1,0 +1,121 @@
+# ── nginx proxy config ───────────────────────────────────────
+# The HTML/CSS/JS is built into the container image from frontend/.
+# Only the nginx site config is mounted here so the proxy rules
+# can be updated without rebuilding the image.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: frontend-nginx-conf
+data:
+  default.conf: |
+    server {
+        listen 3000;
+        root /usr/share/nginx/html;
+        index index.html;
+
+        gzip on;
+        gzip_types text/css application/javascript application/json image/svg+xml;
+        gzip_min_length 1024;
+
+        location /api/ {
+            proxy_pass http://llm-router:8080/;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header Connection '';
+
+            proxy_buffering off;
+            proxy_cache off;
+            proxy_read_timeout 600s;
+            proxy_send_timeout 600s;
+            chunked_transfer_encoding on;
+            add_header X-Accel-Buffering no;
+            add_header Cache-Control no-cache;
+        }
+
+        location / {
+            try_files $uri $uri/ /index.html;
+            add_header Cache-Control "no-cache, no-store, must-revalidate";
+        }
+
+        location /assets/ {
+            expires 1y;
+            add_header Cache-Control "public, immutable";
+        }
+    }
+
+---
+# ── Deployment ───────────────────────────────────────────────
+# Build the image first:
+#   cd frontend && docker build -t llm-frontend:latest .
+# Import into k3s:
+#   docker save llm-frontend:latest | sudo k3s ctr images import -
+# Then apply:
+#   kubectl apply -f k8s/frontend-deployment.yaml
+#   kubectl rollout restart deployment/llm-frontend
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llm-frontend
+  template:
+    metadata:
+      labels:
+        app: llm-frontend
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: llm-replica
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: frontend
+          image: DOCKER_USER/llm-frontend:latest   # filled in by deploy.sh
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 3000
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: frontend-nginx-conf
+
+---
+# ── Service ──────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-frontend-service
+spec:
+  selector:
+    app: llm-frontend
+  type: NodePort
+  ports:
+    - port: 3000
+      targetPort: 3000
+      nodePort: 30300

@@ -1,0 +1,21 @@
+# Stress-test profile — scales up limits so interesting routing behaviour is visible
+# Activate with: --spring.profiles.active=stress
+router:
+  admission:
+    max-queue-depth: 50000       # much higher ceiling — admission sheds EXTREME overload only
+    rate-limit-per-second: 5000  # 5k req/s per client IP
+  hedging:
+    enabled: true
+    multiplier: 1.2              # more aggressive hedging under load
+  request-timeout-ms: 45000
+
+server:
+  tomcat:
+    max-connections: 10000
+    accept-count: 5000
+    threads:
+      max: 1000                  # Tomcat limit; virtual threads are created on top
+
+logging:
+  level:
+    com.example.router: WARN     # reduce log noise during stress

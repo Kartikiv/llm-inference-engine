@@ -1,0 +1,59 @@
+### Build outputs ###
+target/
+**/target/
+.m2/
+build/
+dist/
+frontend/dist/
+figures/
+results/
+coverage/
+
+### Models and local datasets ###
+models/
+*.gguf
+
+### Local configuration and secrets ###
+.env
+.env.*
+!.env.example
+config/*.env
+!config/*.env.example
+.secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+
+### STS ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+
+### IntelliJ IDEA ###
+.idea
+.claude
+*.iws
+*.iml
+*.ipr
+
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/nbdist/
+/.nb-gradle/
+
+### VS Code ###
+.vscode/
+
+### Node ###
+node_modules/
+npm-debug.log*
+
+### OS / misc ###
+.DS_Store
+*.log

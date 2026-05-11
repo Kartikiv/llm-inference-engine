@@ -1,0 +1,16 @@
+spring:
+  application:
+    name: load-tester
+
+tester:
+  target-url: ${TARGET_URL:http://localhost:8080}
+  target-qps: ${TARGET_QPS:100}
+  duration-seconds: ${DURATION_SECONDS:60}
+  strategy: ${STRATEGY:all}    # "all" | "round-robin" | "least-queue" | "intelligent" | "cache-affinity"
+  warmup-seconds: ${WARMUP_SECONDS:5}
+  ramp-up-seconds: ${RAMP_UP_SECONDS:5}
+
+logging:
+  level:
+    com.example.loadtester: INFO
+    root: WARN

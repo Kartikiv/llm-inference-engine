@@ -1,0 +1,87 @@
+{
+  "title": "LLM Intelligent Router",
+  "uid": "llm-router",
+  "schemaVersion": 38,
+  "refresh": "10s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1, "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "type": "stat", "title": "Request Rate (rps)",
+      "targets": [{ "expr": "sum(rate(http_server_requests_seconds_count{uri=\"/v1/generate/stream\", job=\"router\"}[1m]))", "legendFormat": "rps" }],
+      "options": { "colorMode": "background", "graphMode": "area" }
+    },
+    {
+      "id": 2, "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "type": "stat", "title": "Max Latency (ms)",
+      "targets": [{ "expr": "max(http_server_requests_seconds_max{uri=\"/v1/generate/stream\", job=\"router\"}) * 1000", "legendFormat": "max" }],
+      "options": { "colorMode": "background", "thresholds": { "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 5000 }, { "color": "red", "value": 30000 }] } }
+    },
+    {
+      "id": 3, "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "type": "stat", "title": "Error Rate (rps)",
+      "targets": [{ "expr": "sum(rate(http_server_requests_seconds_count{uri=\"/v1/generate/stream\", outcome!=\"SUCCESS\", job=\"router\"}[1m]))", "legendFormat": "errors/s" }],
+      "options": { "colorMode": "background", "thresholds": { "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 0.01 }] } }
+    },
+    {
+      "id": 4, "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "type": "stat", "title": "Admission Rejections",
+      "targets": [{ "expr": "sum(rate(router_admission_rejected_total[1m]))", "legendFormat": "rej/s" }],
+      "options": { "colorMode": "background", "thresholds": { "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }
+    },
+    {
+      "id": 5, "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "type": "timeseries", "title": "Request Latency by Outcome (ms)",
+      "targets": [
+        { "expr": "http_server_requests_seconds_max{uri=\"/v1/generate/stream\", job=\"router\"} * 1000", "legendFormat": "max {{outcome}}" },
+        { "expr": "http_server_requests_seconds_sum{uri=\"/v1/generate/stream\", job=\"router\"} / http_server_requests_seconds_count{uri=\"/v1/generate/stream\", job=\"router\"} * 1000", "legendFormat": "avg {{outcome}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 6, "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "type": "timeseries", "title": "Queue Depth per Replica",
+      "targets": [
+        { "expr": "router_replica_queue_depth{job=\"router\"}", "legendFormat": "{{replica}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 7, "gridPos": { "x": 0, "y": 12, "w": 8, "h": 6 },
+      "type": "timeseries", "title": "Throughput by Outcome (rps)",
+      "targets": [
+        { "expr": "sum(rate(http_server_requests_seconds_count{uri=\"/v1/generate/stream\", job=\"router\"}[1m])) by (outcome)", "legendFormat": "{{outcome}}" }
+      ]
+    },
+    {
+      "id": 8, "gridPos": { "x": 8, "y": 12, "w": 8, "h": 6 },
+      "type": "timeseries", "title": "Circuit Breaker State (0=CLOSED 2=OPEN)",
+      "targets": [
+        { "expr": "router_circuit_breaker_state{job=\"router\"}", "legendFormat": "{{replica}}" }
+      ],
+      "fieldConfig": { "defaults": { "thresholds": { "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }, { "color": "red", "value": 2 }] }, "custom": { "thresholdsStyle": { "mode": "area" } } } }
+    },
+    {
+      "id": 9, "gridPos": { "x": 16, "y": 12, "w": 8, "h": 6 },
+      "type": "timeseries", "title": "Replica Health",
+      "targets": [
+        { "expr": "router_replica_healthy{job=\"router\"}", "legendFormat": "{{replica}}" }
+      ],
+      "fieldConfig": { "defaults": { "min": 0, "max": 1 } }
+    },
+    {
+      "id": 10, "gridPos": { "x": 0, "y": 18, "w": 12, "h": 6 },
+      "type": "timeseries", "title": "Active In-Flight Requests per Replica",
+      "targets": [
+        { "expr": "router_active_requests{job=\"router\"}", "legendFormat": "{{replica}}" }
+      ]
+    },
+    {
+      "id": 11, "gridPos": { "x": 12, "y": 18, "w": 12, "h": 6 },
+      "type": "timeseries", "title": "HTTP Request Rate by URI (rps)",
+      "targets": [
+        { "expr": "sum(rate(http_server_requests_seconds_count{job=\"router\"}[1m])) by (uri, method)", "legendFormat": "{{method}} {{uri}}" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+{"text":"Explain the trade-offs between throughput and p95 latency in multi-replica LLM serving.","kind":"systems","tokens":18}
+{"text":"Why does cache affinity improve time-to-first-token on repeat-user workloads?","kind":"cache","tokens":15}
+{"text":"Describe a workload where fairness and tail latency are in tension.","kind":"fairness","tokens":13}

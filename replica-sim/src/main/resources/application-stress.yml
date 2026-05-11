@@ -1,0 +1,8 @@
+# Stress profile — more workers and a bigger queue
+replica:
+  max-queue-size: 5000
+  max-concurrent-requests: 50
+
+logging:
+  level:
+    com.example.replicasim: WARN

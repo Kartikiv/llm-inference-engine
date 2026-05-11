@@ -1,0 +1,20 @@
+FROM ubuntu:22.04
+RUN apt-get update && apt-get install -y curl tar libgomp1 && rm -rf /var/lib/apt/lists/*
+RUN LATEST=$(curl -sfL https://api.github.com/repos/ggerganov/llama.cpp/releases/latest \
+        | grep '"tag_name"' | head -1 | cut -d'"' -f4) && \
+    [ -n "$LATEST" ] || { echo "ERROR: could not resolve latest llama.cpp tag"; exit 1; } && \
+    echo "Installing llama.cpp $LATEST" && \
+    curl -L -o /tmp/llama.tar.gz \
+      "https://github.com/ggerganov/llama.cpp/releases/download/${LATEST}/llama-${LATEST}-bin-ubuntu-x64.tar.gz" && \
+    mkdir -p /tmp/llama-extract /opt/llama && \
+    tar -xzf /tmp/llama.tar.gz -C /opt/llama && \
+    BINARY=$(find /opt/llama -name "llama-server" -type f | head -1) && \
+    [ -n "$BINARY" ] || { echo "ERROR: llama-server not found in archive"; exit 1; } && \
+    chmod +x "$BINARY" && \
+    LLAMA_DIR=$(dirname "$BINARY") && \
+    printf '#!/bin/sh\nexec env LD_LIBRARY_PATH="%s:$LD_LIBRARY_PATH" "%s" "$@"\n' \
+      "$LLAMA_DIR" "$BINARY" > /usr/local/bin/llama-server && \
+    chmod +x /usr/local/bin/llama-server && \
+    rm -rf /tmp/llama.tar.gz
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/llama-server"]

@@ -1,0 +1,186 @@
+x-llama-common: &llama-common
+  build:
+    context: .
+    dockerfile: Dockerfile.llama-server
+  command:
+    - -m
+    - /models/model.gguf
+    - --host
+    - "0.0.0.0"
+    - --port
+    - "8080"
+    - --parallel
+    - "2"
+    - --cont-batching
+    - -c
+    - "8192"
+    - --cache-type-k
+    - q8_0
+    - -n
+    - "-1"
+    - --threads
+    - "2"
+  volumes:
+    - ${MODEL_PATH:-./models/model.gguf}:/models/model.gguf:ro
+  healthcheck:
+    test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health >/dev/null 2>&1 || exit 1"]
+    interval: 10s
+    timeout: 5s
+    retries: 12
+  restart: unless-stopped
+
+services:
+  llama-0:
+    <<: *llama-common
+
+  llama-1:
+    <<: *llama-common
+
+  llama-2:
+    <<: *llama-common
+
+  replica-0:
+    build:
+      context: .
+      dockerfile: Dockerfile.replica
+    environment:
+      REPLICA_ID: replica-0
+      REPLICA_PORT: "8081"
+      MAX_CONCURRENT: "8"
+      MAX_QUEUE_SIZE: "500"
+      KAFKA_ENABLED: "false"
+      KV_EVICTION_POLICY: ${KV_EVICTION_POLICY:-knapsack}
+      LLAMA_NUM_SLOTS: "2"
+      LLAMA_URL: http://llama-0:8080
+      ROUTER_URL: http://llm-router:8080
+    ports:
+      - "8081:8081"
+    depends_on:
+      llama-0:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8081/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  replica-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.replica
+    environment:
+      REPLICA_ID: replica-1
+      REPLICA_PORT: "8082"
+      MAX_CONCURRENT: "8"
+      MAX_QUEUE_SIZE: "500"
+      KAFKA_ENABLED: "false"
+      KV_EVICTION_POLICY: ${KV_EVICTION_POLICY:-knapsack}
+      LLAMA_NUM_SLOTS: "2"
+      LLAMA_URL: http://llama-1:8080
+      ROUTER_URL: http://llm-router:8080
+    ports:
+      - "8082:8082"
+    depends_on:
+      llama-1:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8082/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  replica-2:
+    build:
+      context: .
+      dockerfile: Dockerfile.replica
+    environment:
+      REPLICA_ID: replica-2
+      REPLICA_PORT: "8083"
+      MAX_CONCURRENT: "8"
+      MAX_QUEUE_SIZE: "500"
+      KAFKA_ENABLED: "false"
+      KV_EVICTION_POLICY: ${KV_EVICTION_POLICY:-knapsack}
+      LLAMA_NUM_SLOTS: "2"
+      LLAMA_URL: http://llama-2:8080
+      ROUTER_URL: http://llm-router:8080
+    ports:
+      - "8083:8083"
+    depends_on:
+      llama-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8083/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  llm-router:
+    build:
+      context: .
+      dockerfile: Dockerfile.router
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      ROUTER_KAFKA_ENABLED: "false"
+    ports:
+      - "${ROUTER_PORT:-8080}:8080"
+    depends_on:
+      replica-0:
+        condition: service_healthy
+      replica-1:
+        condition: service_healthy
+      replica-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/v1/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  llm-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    depends_on:
+      llm-router:
+        condition: service_healthy
+    restart: unless-stopped
+
+  prometheus:
+    profiles: ["observability"]
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=7d"
+    depends_on:
+      llm-router:
+        condition: service_healthy
+    restart: unless-stopped
+
+  grafana:
+    profiles: ["observability"]
+    image: grafana/grafana:11.2.2
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "${GRAFANA_PORT:-3001}:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  grafana-data:

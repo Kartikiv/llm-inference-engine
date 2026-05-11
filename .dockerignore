@@ -1,0 +1,17 @@
+.git
+.idea
+.vscode
+.claude
+
+**/target
+frontend/dist
+node_modules
+results
+figures
+models
+
+.env
+.env.*
+config/*.env
+.secrets
+*.log
