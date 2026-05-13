@@ -6,7 +6,7 @@ spec:
   serviceName: llm-replica
   replicas: 2
   # Parallel: scale up/down all pods at once instead of one-at-a-time.
-  # HPA-driven scale-ups no longer serialize behind vLLM cold-start.
+  # HPA-driven scale-ups no longer serialize behind llama.cpp cold-start.
   podManagementPolicy: Parallel
   selector:
     matchLabels:
@@ -24,7 +24,7 @@ spec:
       # The previous topologySpreadConstraints let replicas spill onto the
       # control node, which OOM'd the kubelet under load. With 2 dedicated
       # replica VMs (4 vCPU / 16 GB each), we get clean isolation: control
-      # plane never competes with vLLM for CPU/RAM.
+      # plane never competes with llama.cpp for CPU/RAM.
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -219,15 +219,13 @@ spec:
     apiVersion: apps/v1
     kind: StatefulSet
     name: llm-replica
-  # Two dedicated 4 vCPU / 16 GiB replica nodes. Baseline = 1 pod per node
-  # (each gets full 4-core CPU → ~2s per request). When CPU > 80%, HPA can
-  # double to 4 pods (2 per node, sharing 4 cores) → 2× throughput at the
-  # cost of ~2× per-request latency. With cpu request=400m, the scheduler
-  # can fit 2 pods per node without resource contention at the request level.
-  # The previous max=2 disabled scaling entirely, which is why HPA showed
-  # "ScalingLimited: TooManyReplicas" even at 184% CPU.
+  # Two dedicated 4 vCPU / 16 GiB replica nodes. Baseline = 1 pod per node.
+  # HPA may scale to 6 pods total (about 3 per node), trading per-request
+  # latency for higher aggregate throughput during bursts. Current per-pod
+  # requests are 500m CPU / 768Mi memory, so the scheduler can place 3 pods
+  # per replica node while keeping the control plane isolated.
   minReplicas: 2
-  maxReplicas: 4
+  maxReplicas: 6
   metrics:
     - type: Resource
       resource:

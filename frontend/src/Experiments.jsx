@@ -1,19 +1,12 @@
-import { useEffect, useState } from 'react'
-import PaperMetrics from './PaperMetrics.jsx'
+import { useEffect, useRef, useState } from 'react'
 
 const STRATEGIES = [
-  'round-robin', 'random', 'power-of-two', 'least-queue',
-  'intelligent-no-cache', 'intelligent', 'cache-affinity', 'mell', 'mell-bin-pack',
+  'round-robin', 'least-queue', 'intelligent', 'cache-affinity', 'mell', 'mell-bin-pack',
 ]
 const EXPERIMENTS = [
-  ['E1_load_ramp', 'Load ramp'],
-  ['E2_cache_reuse', 'Cache reuse'],
-  ['E3_cold_vs_warm', 'Cold vs warm'],
-  ['E4_burst', 'Burst spike'],
-  ['E5_long_context', 'Long context'],
-  ['E6_eviction_policy', 'Eviction policy'],
-  ['E7_heterogeneous', 'Heterogeneous'],
-  ['E8_fairness', 'Fairness'],
+  ['mell_steady_slo', 'MELL steady SLO'],
+  ['mell_kv_pressure', 'MELL KV pressure'],
+  ['mell_migration_benefit', 'MELL migration benefit'],
 ]
 const POLICIES = ['weighted', 'knapsack', 'lru']
 
@@ -21,6 +14,19 @@ const fmtMs = v => v >= 1000 ? (v / 1000).toFixed(2) + 's' : Math.round(v) + 'ms
 const fmtPct = v => (v || 0).toFixed(1) + '%'
 const fmtRate = v => (v || 0).toFixed(1) + '/s'
 const COLORS = ['#818cf8', '#34d399', '#f59e0b', '#f87171', '#22d3ee', '#a78bfa', '#fb923c', '#4ade80', '#f472b6']
+
+// Paper-figure conventions: one color + one abbreviation per strategy, used
+// consistently across every figure so readers can track a strategy at a glance.
+const STRATEGY_META = {
+  'round-robin':    { abbr: 'RR',      color: '#495057' },
+  'least-queue':    { abbr: 'LQ',      color: '#0b7285' },
+  'intelligent':    { abbr: 'Int',     color: '#1864ab' },
+  'cache-affinity': { abbr: 'CA',      color: '#2b8a3e' },
+  'mell':           { abbr: 'MELL',    color: '#c92a2a' },
+  'mell-bin-pack':  { abbr: 'MELL-BP', color: '#5f3dc4' },
+}
+const abbrFor = s => (STRATEGY_META[s.strategy]?.abbr) || s.strategy
+const colorForStrategy = s => (STRATEGY_META[s.strategy]?.color) || '#495057'
 
 function Bar({ value, max, color = 'var(--indigo-l)' }) {
   const pct = max > 0 ? Math.max(2, Math.min(100, value / max * 100)) : 0
@@ -32,14 +38,13 @@ function Bar({ value, max, color = 'var(--indigo-l)' }) {
 }
 
 function SummaryTable({ summaries }) {
-  const maxP95 = Math.max(1, ...summaries.map(s => s.p95LatencyMs || 0))
-  const maxTtft = Math.max(1, ...summaries.map(s => s.p95TtftMs || 0))
+  const fmtPods = s => s.minPodsForSlo ? `${s.minPodsForSlo}` : 'miss'
   return (
     <div style={{ overflowX: 'auto', border: '1px solid var(--bd)', borderRadius: 8 }}>
-      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '.72rem' }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '.68rem' }}>
         <thead style={{ background: 'rgba(15,15,25,.97)' }}>
           <tr>
-            {['Strategy','Policy','OK','p95','95% CI','TTFT p95','Cache','Evict','Fair','RPS','vs RR','Meaning'].map(h => (
+            {['Strategy','Policy','Pods/SLO','SLO goodput','TTFT p95','TPOT p95','E2E p95','KV util','KV imbalance','Useful cache','Evict','Migration net','Load fairness','OK','Meaning'].map(h => (
               <th key={h} style={{ padding: '7px 8px', color: 'var(--dim)', textAlign: 'left', borderBottom: '1px solid var(--bd)', whiteSpace: 'nowrap' }}>{h}</th>
             ))}
           </tr>
@@ -49,15 +54,18 @@ function SummaryTable({ summaries }) {
             <tr key={`${s.strategy}-${s.evictionPolicy}`} style={{ borderBottom: '1px solid rgba(255,255,255,.04)' }}>
               <td style={{ padding: '7px 8px', fontWeight: 800, color: 'var(--indigo-l)', whiteSpace: 'nowrap' }}>{s.strategy}</td>
               <td style={{ padding: '7px 8px', color: 'var(--fg)' }}>{s.evictionPolicy}</td>
-              <td style={{ padding: '7px 8px', color: s.errors ? 'var(--yellow)' : 'var(--green)', fontFamily: 'JetBrains Mono,monospace' }}>{s.successes}/{s.requests}</td>
-              <td style={{ padding: '7px 8px', minWidth: 110 }}><Bar value={s.p95LatencyMs} max={maxP95} color="var(--yellow)" /><span style={{ fontFamily:'JetBrains Mono,monospace' }}>{fmtMs(s.p95LatencyMs)}</span></td>
-              <td style={{ padding: '7px 8px', color: 'var(--dim)', whiteSpace: 'nowrap' }}>{fmtMs(s.p95CiLowMs)} - {fmtMs(s.p95CiHighMs)}</td>
-              <td style={{ padding: '7px 8px', minWidth: 110 }}><Bar value={s.p95TtftMs} max={maxTtft} /><span style={{ fontFamily:'JetBrains Mono,monospace' }}>{fmtMs(s.p95TtftMs)}</span></td>
-              <td style={{ padding: '7px 8px', color: 'var(--green)', fontFamily: 'JetBrains Mono,monospace' }}>{Math.round((s.cacheHitRate || 0) * 100)}%</td>
+              <td style={{ padding: '7px 8px', color: s.minPodsForSlo ? 'var(--green)' : 'var(--red)', fontFamily: 'JetBrains Mono,monospace' }}>{fmtPods(s)}</td>
+              <td style={{ padding: '7px 8px', fontFamily: 'JetBrains Mono,monospace' }}>{fmtRate(s.sloGoodputRps)}</td>
+              <td style={{ padding: '7px 8px', fontFamily:'JetBrains Mono,monospace' }}>{fmtMs(s.p95TtftMs)}</td>
+              <td style={{ padding: '7px 8px', fontFamily:'JetBrains Mono,monospace' }}>{fmtMs(s.p95TpotMs)}</td>
+              <td style={{ padding: '7px 8px', fontFamily:'JetBrains Mono,monospace' }}>{fmtMs(s.p95LatencyMs)}</td>
+              <td style={{ padding: '7px 8px', fontFamily:'JetBrains Mono,monospace' }}>{Math.round((s.avgKvUtilization || 0) * 100)}%</td>
+              <td style={{ padding: '7px 8px', color: (s.kvImbalance || 0) <= 1.5 ? 'var(--green)' : 'var(--yellow)', fontFamily:'JetBrains Mono,monospace' }}>{(s.kvImbalance || 0).toFixed(2)}x</td>
+              <td style={{ padding: '7px 8px', color: 'var(--green)', fontFamily: 'JetBrains Mono,monospace' }}>{Math.round((s.usefulCacheReuseRatio || 0) * 100)}%</td>
               <td style={{ padding: '7px 8px', color: s.evictionRate ? 'var(--yellow)' : 'var(--dim)', fontFamily: 'JetBrains Mono,monospace' }}>{Math.round((s.evictionRate || 0) * 100)}%</td>
+              <td style={{ padding: '7px 8px', color: (s.migrationNetBenefitMs || 0) >= 0 ? 'var(--green)' : 'var(--red)', fontFamily:'JetBrains Mono,monospace' }}>{fmtMs(s.migrationNetBenefitMs || 0)}</td>
               <td style={{ padding: '7px 8px', color: s.fairnessScore > .8 ? 'var(--green)' : 'var(--yellow)', fontFamily: 'JetBrains Mono,monospace' }}>{(s.fairnessScore || 0).toFixed(2)}</td>
-              <td style={{ padding: '7px 8px', fontFamily: 'JetBrains Mono,monospace' }}>{fmtRate(s.throughputRps)}</td>
-              <td style={{ padding: '7px 8px', color: s.p95ImprovementVsBaselinePct >= 0 ? 'var(--green)' : 'var(--red)', fontFamily: 'JetBrains Mono,monospace' }}>{fmtPct(s.p95ImprovementVsBaselinePct)}</td>
+              <td style={{ padding: '7px 8px', color: s.errors ? 'var(--yellow)' : 'var(--green)', fontFamily: 'JetBrains Mono,monospace' }}>{s.successes}/{s.requests}</td>
               <td style={{ padding: '7px 8px', color: 'var(--dim)', minWidth: 260 }}>{s.interpretation}</td>
             </tr>
           ))}
@@ -116,17 +124,119 @@ function fmtNum(v, unit = '') {
   return v.toFixed(2)
 }
 
-function FigureFrame({ title, subtitle, children, height = 330, wide = false }) {
+function paperizeColor(value) {
+  if (!value) return value
+  const m = value.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/)
+  if (m && m[1] === '255' && m[2] === '255' && m[3] === '255') {
+    const alpha = m[4] != null ? Number(m[4]) : 1
+    const v = Math.max(20, Math.round(255 - alpha * 235))
+    return `rgb(${v},${v},${v})`
+  }
+  if (value === '#fff' || value === '#ffffff' || value === 'white') return '#111'
+  return value
+}
+
+function downloadSvgAsPng(svgEl, filename, scale = 3) {
+  if (!svgEl) return
+  const vb = (svgEl.getAttribute('viewBox') || '0 0 760 340').split(/\s+/).map(Number)
+  const width = vb[2] || 760
+  const height = vb[3] || 340
+  const cloned = svgEl.cloneNode(true)
+  cloned.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+  cloned.setAttribute('width', String(width))
+  cloned.setAttribute('height', String(height))
+  const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
+  bg.setAttribute('x', '0'); bg.setAttribute('y', '0')
+  bg.setAttribute('width', String(width)); bg.setAttribute('height', String(height))
+  bg.setAttribute('fill', '#ffffff')
+  cloned.insertBefore(bg, cloned.firstChild)
+  cloned.querySelectorAll('text').forEach(t => {
+    t.setAttribute('fill', paperizeColor(t.getAttribute('fill') || '#fff'))
+    if (!t.getAttribute('font-family')) t.setAttribute('font-family', 'Helvetica, Arial, sans-serif')
+  })
+  cloned.querySelectorAll('line, path, rect, polygon, circle').forEach(e => {
+    const stroke = e.getAttribute('stroke')
+    if (stroke) e.setAttribute('stroke', paperizeColor(stroke))
+    const fill = e.getAttribute('fill')
+    if (fill && fill !== 'none') {
+      const recolored = paperizeColor(fill)
+      if (recolored !== fill) e.setAttribute('fill', recolored)
+    }
+  })
+  const xml = new XMLSerializer().serializeToString(cloned)
+  const svg64 = btoa(unescape(encodeURIComponent(xml)))
+  const img = new Image()
+  img.onload = () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(width * scale)
+    canvas.height = Math.round(height * scale)
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+    canvas.toBlob(blob => {
+      if (!blob) return
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename.endsWith('.png') ? filename : `${filename}.png`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      setTimeout(() => URL.revokeObjectURL(url), 1500)
+    }, 'image/png')
+  }
+  img.src = 'data:image/svg+xml;base64,' + svg64
+}
+
+function formatMetricValue(v, unit) {
+  if (v == null || !Number.isFinite(v)) return '–'
+  if (unit === 'ms') return v >= 1000 ? (v / 1000).toFixed(2) + ' s' : Math.round(v) + ' ms'
+  if (unit === '%') return v.toFixed(1) + '%'
+  if (unit === '/s') return v.toFixed(2) + '/s'
+  if (unit === '×') return v.toFixed(2) + '×'
+  if (unit === 'pods') return Math.round(v).toString()
+  if (Math.abs(v) >= 100) return v.toFixed(0)
+  if (Math.abs(v) >= 10) return v.toFixed(1)
+  return v.toFixed(2)
+}
+
+const PAPER = {
+  ink: '#0a0a0a',
+  inkSoft: '#2a2a2a',
+  inkDim: '#4a4a4a',
+  inkFaint: '#6b6b6b',
+  inkMuted: '#8a8a8a',
+  axis: '#3a3a3a',
+  grid: '#dcdcdc',
+  gridFaint: '#eeeeee',
+  best: '#0f7a3c',
+  miss: '#b91c1c',
+  bg: '#ffffff',
+  panel: '#ffffff',
+  border: '#cfcfcf',
+}
+
+function FigureFrame({ title, subtitle, caption, filename, children, height = 330, wide = false }) {
+  const svgRef = useRef(null)
+  const safeName = (filename || title || 'figure').replace(/[^\w\-]+/g, '_').replace(/^_+|_+$/g, '')
   return (
-    <div style={{ background:'linear-gradient(180deg,rgba(255,255,255,.035),rgba(0,0,0,.22))', border:'1px solid var(--bd)', borderRadius:8, padding:'13px 14px', gridColumn: wide ? '1 / -1' : 'auto' }}>
+    <div style={{ background:PAPER.panel, border:`1px solid ${PAPER.border}`, borderRadius:8, padding:'14px 16px 16px', gridColumn: wide ? '1 / -1' : 'auto', boxShadow:'0 1px 2px rgba(0,0,0,.04)' }}>
       <div style={{ display:'flex', justifyContent:'space-between', gap:12, alignItems:'baseline' }}>
-        <div style={{ fontWeight:900, color:'var(--tx)', fontSize:'.84rem', letterSpacing:'.01em' }}>{title}</div>
-        <div style={{ color:'var(--muted)', fontFamily:'JetBrains Mono,monospace', fontSize:'.58rem' }}>figure</div>
+        <div style={{ fontWeight:800, color:PAPER.ink, fontSize:'.84rem', letterSpacing:'.005em', fontFamily:'Georgia, "Times New Roman", serif' }}>{title}</div>
+        <button
+          onClick={() => downloadSvgAsPng(svgRef.current, safeName)}
+          style={{ fontSize:'.6rem', padding:'3px 9px', letterSpacing:'.04em', fontWeight:700, background:'#f4f4f4', color:'#222', border:`1px solid ${PAPER.border}`, borderRadius:5, cursor:'pointer' }}
+          title="Download paper-style PNG (3x DPR)"
+        >
+          ⬇ PNG
+        </button>
       </div>
-      {subtitle && <div style={{ color:'var(--dim)', fontSize:'.68rem', marginTop:3, marginBottom:10, lineHeight:1.35 }}>{subtitle}</div>}
-      <svg viewBox={`0 0 760 ${height}`} width="100%" height={height} role="img" style={{ display:'block', overflow:'visible' }}>
+      {subtitle && <div style={{ color:PAPER.inkDim, fontSize:'.68rem', marginTop:3, marginBottom:10, lineHeight:1.4, fontFamily:'Georgia, "Times New Roman", serif' }}>{subtitle}</div>}
+      <svg ref={svgRef} viewBox={`0 0 760 ${height}`} width="100%" height={height} role="img" style={{ display:'block', overflow:'visible', background:PAPER.bg }} fontFamily='Helvetica, Arial, sans-serif'>
         {children}
       </svg>
+      {caption && <div style={{ color:PAPER.inkFaint, fontSize:'.62rem', marginTop:8, lineHeight:1.5, fontStyle:'italic', fontFamily:'Georgia, "Times New Roman", serif' }}>{caption}</div>}
     </div>
   )
 }
@@ -269,13 +379,16 @@ function ConfidenceForest({ summaries }) {
 function MetricHeatmap({ summaries }) {
   if (!summaries.length) return null
   const metrics = [
-    { label:'p95 latency', fn:s => s.p95LatencyMs, higherBetter:false, unit:'ms', weight:2.0 },
-    { label:'TTFT p95', fn:s => s.p95TtftMs, higherBetter:false, unit:'ms', weight:1.6 },
-    { label:'cache hit', fn:s => (s.cacheHitRate || 0) * 100, higherBetter:true, unit:'%', weight:1.1 },
+    { label:'pods/SLO', fn:s => s.minPodsForSlo || 99, higherBetter:false, unit:'', weight:2.0 },
+    { label:'SLO goodput', fn:s => s.sloGoodputRps || 0, higherBetter:true, unit:'/s', weight:1.6 },
+    { label:'TTFT p95', fn:s => s.p95TtftMs || 0, higherBetter:false, unit:'ms', weight:1.2 },
+    { label:'TPOT p95', fn:s => s.p95TpotMs || 0, higherBetter:false, unit:'ms', weight:1.2 },
+    { label:'E2E p95', fn:s => s.p95LatencyMs || 0, higherBetter:false, unit:'ms', weight:1.2 },
+    { label:'KV util', fn:s => (s.avgKvUtilization || 0) * 100, higherBetter:true, unit:'%', weight:1.0 },
+    { label:'KV skew', fn:s => s.kvImbalance || 1, higherBetter:false, unit:'x', weight:1.0 },
+    { label:'cache reuse', fn:s => (s.usefulCacheReuseRatio || 0) * 100, higherBetter:true, unit:'%', weight:1.0 },
     { label:'eviction', fn:s => (s.evictionRate || 0) * 100, higherBetter:false, unit:'%', weight:.8 },
-    { label:'fairness', fn:s => (s.fairnessScore || 0) * 100, higherBetter:true, unit:'%', weight:1.0 },
-    { label:'throughput', fn:s => s.throughputRps, higherBetter:true, unit:'/s', weight:1.4 },
-    { label:'tail amp', fn:s => s.tailAmplification, higherBetter:false, unit:'x', weight:1.2 },
+    { label:'fairness', fn:s => (s.fairnessScore || 0) * 100, higherBetter:true, unit:'%', weight:1.2 },
   ]
   const domains = metrics.map(({ fn }) => {
     const vals = summaries.map(fn)
@@ -311,7 +424,7 @@ function MetricHeatmap({ summaries }) {
     if (unit === '/s') return raw.toFixed(1) + '/s'
     return raw.toFixed(1)
   }
-  const x0 = 178, y0 = 72, cellW = 72, cellH = 32
+  const x0 = 140, y0 = 72, cellW = 58, cellH = 32
   const scoreX = x0 + metrics.length * cellW + 18
   const height = Math.max(318, 128 + ranked.length * cellH)
   return (
@@ -357,7 +470,7 @@ function MetricHeatmap({ summaries }) {
         <text x="0" y="5" fill="rgba(255,255,255,.48)" fontSize="10">worse</text>
         {[0,.1,.2,.3,.4,.5,.6,.7,.8,.9,1].map((v, i) => <rect key={v} x={48+i*19} y="-6" width="18" height="10" fill={colorFor(v)} />)}
         <text x="265" y="5" fill="rgba(255,255,255,.48)" fontSize="10">better</text>
-        <text x="366" y="5" fill="rgba(255,255,255,.38)" fontSize="10">Composite weights emphasize p95, TTFT, throughput, and tail amplification.</text>
+        <text x="366" y="5" fill="rgba(255,255,255,.38)" fontSize="10">Composite weights emphasize SLO capacity, latency, KV packing, cache reuse, and fairness.</text>
       </g>
     </FigureFrame>
   )
@@ -491,19 +604,22 @@ function ReplicaAllocationMatrix({ summaries }) {
   if (!replicas.length) return null
   const x0 = 160, y0 = 62, cellW = Math.min(104, 520 / Math.max(1, replicas.length)), cellH = 30
   return (
-    <FigureFrame title="Replica Allocation Matrix" subtitle="Shows whether a routing strategy is concentrating load or spreading requests. This is the operational counterpart to fairness score." height={Math.max(250, 96 + summaries.length * cellH)}>
-      {replicas.map((r, j) => <text key={r} x={x0+j*cellW+cellW/2} y={38} fill="rgba(255,255,255,.62)" fontSize="10" textAnchor="middle">{r.replace('llm-replica-', 'r')}</text>)}
+    <FigureFrame title="Replica Allocation Matrix" subtitle="Per-strategy distribution of requests across replicas. Darker shading = larger share of load on that replica. The operational counterpart to the Jain fairness index." caption="Rows are strategies, columns are replicas. Each cell shows the fraction of completed requests routed to that replica." filename="fig11_replica_allocation" height={Math.max(260, 96 + summaries.length * cellH)}>
+      {replicas.map((r, j) => <text key={r} x={x0+j*cellW+cellW/2} y={42} fill={PAPER.ink} fontSize="10.5" fontWeight="700" textAnchor="middle" fontFamily="Helvetica, Arial, sans-serif">{r.replace('llm-replica-', 'r')}</text>)}
+      <line x1={x0} y1={48} x2={x0 + replicas.length * cellW - 4} y2={48} stroke={PAPER.axis} strokeWidth="1" />
       {summaries.map((s, i) => {
         const total = Object.values(s.replicaCounts || {}).reduce((a,b)=>a+b,0) || 1
         return (
           <g key={labelFor(s)}>
-            <text x={x0-10} y={y0+i*cellH+18} fill="rgba(255,255,255,.72)" fontSize="10" textAnchor="end">{s.strategy}</text>
+            <text x={x0-10} y={y0+i*cellH+18} fill={PAPER.ink} fontSize="11" fontWeight="700" textAnchor="end" fontFamily="Helvetica, Arial, sans-serif">{abbrFor(s)}</text>
             {replicas.map((r, j) => {
               const pct = (s.replicaCounts?.[r] || 0) / total
+              const fillOp = 0.08 + pct * 0.85
+              const textColor = pct > 0.45 ? '#ffffff' : PAPER.ink
               return (
                 <g key={r}>
-                  <rect x={x0+j*cellW} y={y0+i*cellH} width={cellW-4} height={cellH-4} rx="3" fill="#818cf8" opacity={.12 + pct * .8} />
-                  <text x={x0+j*cellW+cellW/2} y={y0+i*cellH+17} fill="rgba(255,255,255,.8)" fontSize="10" textAnchor="middle">{Math.round(pct*100)}%</text>
+                  <rect x={x0+j*cellW} y={y0+i*cellH} width={cellW-4} height={cellH-4} rx="3" fill="#3b5bdb" fillOpacity={fillOp} stroke={PAPER.border} strokeWidth="0.5" />
+                  <text x={x0+j*cellW+cellW/2} y={y0+i*cellH+17} fill={textColor} fontSize="10" fontWeight="700" textAnchor="middle" fontFamily="Helvetica, Arial, sans-serif">{Math.round(pct*100)}%</text>
                 </g>
               )
             })}
@@ -514,32 +630,210 @@ function ReplicaAllocationMatrix({ summaries }) {
   )
 }
 
+const PAPER_METRICS = [
+  {
+    key: 'p95_e2e_latency',
+    label: 'p95 End-to-End Latency',
+    axisLabel: 'p95 Latency',
+    unit: 'ms',
+    lowerBetter: true,
+    fn: s => s.p95LatencyMs || 0,
+    ci: s => [s.p95CiLowMs || s.p95LatencyMs || 0, s.p95CiHighMs || s.p95LatencyMs || 0],
+    caption: '95th-percentile end-to-end request latency with bootstrap 95% confidence intervals (whiskers). Non-overlapping intervals indicate a statistically meaningful difference between strategies.',
+  },
+  {
+    key: 'p95_ttft',
+    label: 'p95 Time-to-First-Token (TTFT)',
+    axisLabel: 'p95 TTFT',
+    unit: 'ms',
+    lowerBetter: true,
+    fn: s => s.p95TtftMs || 0,
+    caption: '95th-percentile prefill latency. Reflects queueing delay plus prefill compute for the prompt prefix that was not served from the KV cache.',
+  },
+  {
+    key: 'p95_improvement_vs_baseline',
+    label: 'p95 Latency Improvement vs Baseline',
+    axisLabel: 'Improvement',
+    unit: '%',
+    lowerBetter: false,
+    fn: s => s.p95ImprovementVsBaselinePct || 0,
+    colorBySign: true,
+    skipBaseline: true,
+    caption: 'p95 end-to-end latency improvement (%) versus the round-robin baseline. Positive bars indicate strategies that outperform baseline; negative bars indicate degradation.',
+  },
+]
+
+// Paper-grade palette for bar fills — darker, less saturated than the dashboard set.
+const PAPER_BARS = ['#3b5bdb', '#2b8a3e', '#b15c00', '#a31515', '#0b7285', '#5f3dc4']
+
+function MetricBarChart({ summaries, metric, idx }) {
+  if (!summaries.length) return null
+  const data = summaries.map(s => ({
+    label: abbrFor(s),
+    fullLabel: labelFor(s),
+    color: colorForStrategy(s),
+    value: metric.fn(s) || 0,
+    ci: metric.ci ? metric.ci(s) : null,
+    missing: metric.missing ? metric.missing(s) : false,
+  }))
+  // Sort bars by performance (best first), missing values always last —
+  // matches research-paper convention and surfaces the ranking visually.
+  data.sort((a, b) => {
+    if (a.missing && !b.missing) return 1
+    if (!a.missing && b.missing) return -1
+    if (a.missing && b.missing) return 0
+    return metric.lowerBetter ? a.value - b.value : b.value - a.value
+  })
+  const x0 = 88, y0 = 252, w = 612, h = 196
+  const vals = data.flatMap(d => [d.missing ? 0 : d.value, ...(d.ci ? d.ci : [])])
+  const minRaw = Math.min(0, ...vals)
+  const maxRaw = Math.max(0, ...vals)
+  const span = Math.max(0.0001, maxRaw - minRaw)
+  const minV = minRaw - span * 0.04
+  const maxV = maxRaw + span * 0.18
+  const yScale = v => y0 - (v - minV) / (maxV - minV) * h
+  const groupW = w / data.length
+  const bw = Math.min(54, groupW * 0.58)
+  const zeroY = yScale(0)
+  const valid = data.filter(d => !d.missing && Number.isFinite(d.value))
+  let bestIdx = -1
+  if (valid.length) {
+    const best = metric.lowerBetter
+      ? valid.reduce((a, b) => (b.value < a.value ? b : a))
+      : valid.reduce((a, b) => (b.value > a.value ? b : a))
+    bestIdx = data.indexOf(best)
+  }
+  const dirText = metric.lowerBetter ? '↓ lower is better' : '↑ higher is better'
+  const ticks = niceTicks(maxV, 5).filter(v => v >= minV - span * 0.05)
+  return (
+    <FigureFrame
+      title={`Figure ${idx + 1}. ${metric.label}`}
+      subtitle={metric.caption}
+      caption={`Each bar is one strategy × eviction-policy configuration. Best value is outlined and its x-axis label is highlighted. ${dirText}.`}
+      filename={`fig${String(idx + 1).padStart(2, '0')}_${metric.key}`}
+      height={350}
+    >
+      {/* plot border */}
+      <rect x={x0} y={y0 - h} width={w} height={h} fill="none" stroke={PAPER.axis} strokeWidth="1" />
+      {/* y-axis tick marks + horizontal gridlines */}
+      {ticks.map(v => {
+        const yy = yScale(v)
+        return (
+          <g key={v}>
+            <line x1={x0 - 5} y1={yy} x2={x0} y2={yy} stroke={PAPER.axis} strokeWidth="1" />
+            <line x1={x0} y1={yy} x2={x0 + w} y2={yy} stroke={PAPER.gridFaint} strokeDasharray={Math.abs(v) < 1e-9 ? '' : '3 5'} />
+            <text x={x0 - 8} y={yy + 4} fill={PAPER.inkSoft} fontSize="10" textAnchor="end" fontFamily="Helvetica, Arial, sans-serif">{formatMetricValue(v, metric.unit)}</text>
+          </g>
+        )
+      })}
+      {/* zero baseline if data spans negative */}
+      {minV < 0 && (
+        <line x1={x0} y1={zeroY} x2={x0 + w} y2={zeroY} stroke={PAPER.axis} strokeWidth="1.2" />
+      )}
+      {/* y-axis title (rotated) */}
+      <text x={28} y={y0 - h / 2} fill={PAPER.ink} fontSize="11.5" fontWeight="700" textAnchor="middle" transform={`rotate(-90 28 ${y0 - h / 2})`}>
+        {metric.axisLabel}{metric.unit ? ` (${metric.unit})` : ''}
+      </text>
+      {/* direction badge */}
+      <rect x={x0 + w - 138} y={18} width="138" height="18" rx="9" fill="#f3f4f6" stroke={PAPER.border} />
+      <text x={x0 + w - 69} y={31} fill={PAPER.ink} fontSize="11" fontWeight="700" textAnchor="middle">{dirText}</text>
+
+      {/* bars */}
+      {data.map((d, i) => {
+        const cx = x0 + groupW * i + groupW / 2
+        const isBest = i === bestIdx
+        if (d.missing) {
+          return (
+            <g key={d.fullLabel}>
+              <rect x={cx - bw / 2} y={zeroY - 3} width={bw} height={6} fill="#fee2e2" stroke={PAPER.miss} strokeDasharray="3 3" />
+              <text x={cx} y={zeroY - 10} fill={PAPER.miss} fontSize="10.5" fontWeight="800" textAnchor="middle">miss</text>
+              <text x={cx} y={y0 + 18} fill={PAPER.inkSoft} fontSize="11" textAnchor="middle" fontWeight="600" fontFamily="Helvetica, Arial, sans-serif">{d.label}</text>
+            </g>
+          )
+        }
+        const by = yScale(d.value)
+        const top = Math.min(by, zeroY)
+        const barH = Math.max(2, Math.abs(by - zeroY))
+        const color = d.color
+        return (
+          <g key={d.fullLabel}>
+            <rect x={cx - bw / 2} y={top} width={bw} height={barH} fill={color} fillOpacity={isBest ? 0.95 : 0.82} stroke={isBest ? PAPER.ink : color} strokeWidth={isBest ? 1.6 : 0.6} rx="2" />
+            {d.ci && Math.abs(d.ci[1] - d.ci[0]) > 1e-6 && (
+              <g stroke={PAPER.ink} strokeWidth="1.3" fill="none">
+                <line x1={cx} x2={cx} y1={yScale(d.ci[0])} y2={yScale(d.ci[1])} />
+                <line x1={cx - 7} x2={cx + 7} y1={yScale(d.ci[0])} y2={yScale(d.ci[0])} />
+                <line x1={cx - 7} x2={cx + 7} y1={yScale(d.ci[1])} y2={yScale(d.ci[1])} />
+              </g>
+            )}
+            <text x={cx} y={by - 7} fill={PAPER.ink} fontSize="10.5" fontWeight="700" textAnchor="middle" fontFamily="Helvetica, Arial, sans-serif">{formatMetricValue(d.value, metric.unit)}</text>
+            <text x={cx} y={y0 + 18} fill={isBest ? PAPER.best : PAPER.ink} fontSize="11" textAnchor="middle" fontWeight={isBest ? 800 : 600} fontFamily="Helvetica, Arial, sans-serif">{d.label}</text>
+          </g>
+        )
+      })}
+      {/* x-axis title */}
+      <text x={x0 + w / 2} y={y0 + 46} fill={PAPER.ink} fontSize="12" fontWeight="700" textAnchor="middle" fontFamily='Georgia, "Times New Roman", serif' fontStyle="italic">Routing Strategy</text>
+    </FigureFrame>
+  )
+}
+
+function downloadAllFigures(container) {
+  if (!container) return
+  const svgs = Array.from(container.querySelectorAll('svg[data-figure-key]'))
+  svgs.forEach((svg, i) => {
+    const name = svg.getAttribute('data-figure-key') || `figure_${i + 1}`
+    setTimeout(() => downloadSvgAsPng(svg, name), i * 220)
+  })
+}
+
 function ResearchCharts({ job }) {
   const summaries = job?.summaries || []
-  const rows = job?.rows || []
+  const containerRef = useRef(null)
   if (!summaries.length) return null
   return (
-    <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit,minmax(520px,1fr))', gap:12 }}>
-      <MetricHeatmap summaries={summaries} />
-      <LatencyEcdf rows={rows} />
-      <ConfidenceForest summaries={summaries} />
-      <LatencyBoxPlot rows={rows} />
-      <TimelineChart rows={rows} />
-      <TtftCacheScatter summaries={summaries} />
-      <TradeoffRadar summaries={summaries} />
-      <TokenDistribution rows={rows} />
-      <ReplicaAllocationMatrix summaries={summaries} />
+    <div ref={containerRef}>
+      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'baseline', margin:'14px 4px 8px' }}>
+        <div>
+          <div style={{ fontWeight:900, fontSize:'.92rem', color:'var(--tx)' }}>Per-Metric Comparisons (10 figures)</div>
+          <div style={{ fontSize:'.66rem', color:'var(--dim)', marginTop:2 }}>Each figure follows research-paper conventions: titled axes with units, gridlines, best-bar highlight, direction indicator, and a caption. PNGs are rendered at 3× DPR with a white background.</div>
+        </div>
+        <button
+          className="btn"
+          style={{ fontSize:'.66rem', padding:'5px 11px', fontWeight:700 }}
+          onClick={() => downloadAllFigures(containerRef.current)}
+        >
+          ⬇ Download all PNGs
+        </button>
+      </div>
+      <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit,minmax(540px,1fr))', gap:12 }}>
+        {PAPER_METRICS.map((m, i) => (
+          <FigureKeyTagger key={m.key} figureKey={`fig${String(i + 1).padStart(2, '0')}_${m.key}`}>
+            <MetricBarChart metric={m} summaries={summaries} idx={i} />
+          </FigureKeyTagger>
+        ))}
+        <FigureKeyTagger figureKey="fig11_replica_allocation">
+          <ReplicaAllocationMatrix summaries={summaries} />
+        </FigureKeyTagger>
+      </div>
     </div>
   )
 }
 
+function FigureKeyTagger({ figureKey, children }) {
+  const wrapRef = useRef(null)
+  useEffect(() => {
+    const svg = wrapRef.current?.querySelector('svg')
+    if (svg) svg.setAttribute('data-figure-key', figureKey)
+  })
+  return <div ref={wrapRef} style={{ display:'contents' }}>{children}</div>
+}
+
 export default function Experiments() {
-  const [experiment, setExperiment] = useState('E2_cache_reuse')
+  const [experiment, setExperiment] = useState('mell_steady_slo')
   const [selected, setSelected] = useState(['round-robin','least-queue','intelligent','cache-affinity','mell','mell-bin-pack'])
   const [policies, setPolicies] = useState(['weighted'])
   const [runs, setRuns] = useState(3)
-  const [requests, setRequests] = useState(50)
-  const [concurrency, setConcurrency] = useState(8)
+  const [requests, setRequests] = useState(80)
+  const [concurrency, setConcurrency] = useState(6)
   const [job, setJob] = useState(null)
   const [history, setHistory] = useState([])
   const [err, setErr] = useState('')
@@ -548,7 +842,21 @@ export default function Experiments() {
 
   const run = async () => {
     setErr('')
-    const body = { experiment, strategies: selected, evictionPolicies: policies, runsPerConfig: runs, requestsPerRun: requests, concurrency, maxOutputTokens: 48, clearCacheBetweenRuns: true, seed: 590 }
+    const body = {
+      experiment,
+      strategies: selected,
+      evictionPolicies: policies,
+      runsPerConfig: runs,
+      requestsPerRun: requests,
+      concurrency,
+      maxOutputTokens: 16,
+      ttftSloMs: 2500,
+      tpotSloMs: 350,
+      e2eSloMs: 8000,
+      expectedReplicas: 6,
+      clearCacheBetweenRuns: true,
+      seed: 590
+    }
     try {
       const res = await fetch('/api/v1/experiments/run', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) })
       if (!res.ok) throw new Error('HTTP ' + res.status)
@@ -570,7 +878,12 @@ export default function Experiments() {
 
   const progress = job ? job.completedRequests / Math.max(1, job.totalRequests) : 0
   const summaries = job?.summaries || []
-  const winner = summaries.length ? [...summaries].sort((a,b)=>a.p95LatencyMs-b.p95LatencyMs)[0] : null
+  const winner = summaries.length ? [...summaries].sort((a,b)=>{
+    const ap = a.minPodsForSlo || 99
+    const bp = b.minPodsForSlo || 99
+    if (ap !== bp) return ap - bp
+    return (b.sloGoodputRps || 0) - (a.sloGoodputRps || 0)
+  })[0] : null
 
   return (
     <div className="tools-layout" style={{ maxWidth: 1240 }}>
@@ -578,7 +891,7 @@ export default function Experiments() {
         <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:12 }}>
           <div>
             <div className="tools-title" style={{ margin:0 }}>Research Experiments</div>
-            <div style={{ fontSize:'.72rem', color:'var(--dim)', marginTop:3 }}>Repeatable server-side workloads with raw CSV, confidence intervals, baseline effects, and interpretation.</div>
+            <div style={{ fontSize:'.72rem', color:'var(--dim)', marginTop:3 }}>Hardware-sized MELL comparisons using 10 metrics: SLO capacity, goodput, latency, KV packing, migration benefit, and fairness.</div>
           </div>
           <button className="btn btn-danger" onClick={run} disabled={!selected.length || !policies.length || job?.status === 'running'}>Run Experiment</button>
         </div>
@@ -592,8 +905,8 @@ export default function Experiments() {
               {EXPERIMENTS.map(([id,label]) => <option key={id} value={id}>{label}</option>)}
             </select>
           </div>
-          <label style={{ fontSize:'.68rem', color:'var(--dim)' }}>Runs per config<input type="number" min="1" max="10" value={runs} onChange={e=>setRuns(+e.target.value)} style={{ display:'block', width:'100%', marginTop:5, background:'var(--s2)', color:'var(--fg)', border:'1px solid var(--bd)', borderRadius:7, padding:'7px 9px' }} /></label>
-          <label style={{ fontSize:'.68rem', color:'var(--dim)' }}>Requests per run<input type="number" min="5" max="1000" value={requests} onChange={e=>setRequests(+e.target.value)} style={{ display:'block', width:'100%', marginTop:5, background:'var(--s2)', color:'var(--fg)', border:'1px solid var(--bd)', borderRadius:7, padding:'7px 9px' }} /></label>
+          <label style={{ fontSize:'.68rem', color:'var(--dim)' }}>Runs per config<input type="number" min="1" max="5" value={runs} onChange={e=>setRuns(+e.target.value)} style={{ display:'block', width:'100%', marginTop:5, background:'var(--s2)', color:'var(--fg)', border:'1px solid var(--bd)', borderRadius:7, padding:'7px 9px' }} /></label>
+          <label style={{ fontSize:'.68rem', color:'var(--dim)' }}>Requests per run<input type="number" min="20" max="240" value={requests} onChange={e=>setRequests(+e.target.value)} style={{ display:'block', width:'100%', marginTop:5, background:'var(--s2)', color:'var(--fg)', border:'1px solid var(--bd)', borderRadius:7, padding:'7px 9px' }} /></label>
         </div>
 
         <div style={{ display:'grid', gridTemplateColumns:'2fr 1fr 160px', gap:12, alignItems:'start' }}>
@@ -607,7 +920,7 @@ export default function Experiments() {
             <div style={{ fontSize:'.68rem', color:'var(--dim)', marginBottom:5 }}>Eviction policies</div>
             <div style={{ display:'flex', gap:6, flexWrap:'wrap' }}>{POLICIES.map(p => <button key={p} onClick={()=>toggle(policies,setPolicies,p)} className="btn" style={{ fontSize:'.68rem', padding:'5px 8px', color:policies.includes(p)?'var(--green)':'var(--dim)', borderColor:policies.includes(p)?'var(--green)':'var(--bd)' }}>{p}</button>)}</div>
           </div>
-          <label style={{ fontSize:'.68rem', color:'var(--dim)' }}>Concurrency<input type="number" min="1" max="128" value={concurrency} onChange={e=>setConcurrency(+e.target.value)} style={{ display:'block', width:'100%', marginTop:5, background:'var(--s2)', color:'var(--fg)', border:'1px solid var(--bd)', borderRadius:7, padding:'7px 9px' }} /></label>
+          <label style={{ fontSize:'.68rem', color:'var(--dim)' }}>Concurrency<input type="number" min="1" max="18" value={concurrency} onChange={e=>setConcurrency(+e.target.value)} style={{ display:'block', width:'100%', marginTop:5, background:'var(--s2)', color:'var(--fg)', border:'1px solid var(--bd)', borderRadius:7, padding:'7px 9px' }} /></label>
         </div>
       </div>
 
@@ -618,12 +931,11 @@ export default function Experiments() {
             <span>{job.completedRequests}/{job.totalRequests}</span>
           </div>
           <div style={{ height:7, background:'rgba(255,255,255,.07)', borderRadius:4, overflow:'hidden' }}><div style={{ height:'100%', width:`${(progress*100).toFixed(1)}%`, background: job.status === 'completed' ? 'var(--green)' : 'var(--indigo-l)' }} /></div>
-          {winner && <div style={{ color:'var(--green)', fontSize:'.76rem' }}>Best p95 latency: <b>{winner.strategy}</b> ({winner.evictionPolicy}) at {fmtMs(winner.p95LatencyMs)}.</div>}
+          {winner && <div style={{ color:'var(--green)', fontSize:'.76rem' }}>Best SLO capacity: <b>{winner.strategy}</b> ({winner.evictionPolicy}) at {winner.minPodsForSlo || 'miss'} pods/SLO and {fmtRate(winner.sloGoodputRps)} goodput.</div>}
           {job.status === 'completed' && <a className="btn" href={`/api/v1/experiments/${job.id}/csv`} style={{ width:120, textAlign:'center', textDecoration:'none' }}>Export CSV</a>}
         </div>
       )}
 
-      <PaperMetrics job={job} />
       {summaries.length > 0 && <SummaryTable summaries={summaries} />}
       <ResearchCharts job={job} />
 

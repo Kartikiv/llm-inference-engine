@@ -369,7 +369,7 @@ public class KVSlotScheduler {
      * forcing the DP to leave enough room for one eviction. The victim is the
      * non-busy slot not selected by the optimal keep set. For the current slot
      * counts this exact DP is tiny, but it gives a real implementation of the
-     * objective instead of only using "knapsack" as vocabulary.
+     * objective.
      */
     private int chooseKnapsackVictim(String incomingPrefix) {
         int[] slots = new int[numSlots];
