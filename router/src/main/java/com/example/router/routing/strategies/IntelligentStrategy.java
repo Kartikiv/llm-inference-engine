@@ -112,12 +112,36 @@ public class IntelligentStrategy implements RoutingStrategy {
         int effectiveQueue = r.getQueueDepth() + (int) r.getActiveRequests().get();
         boolean memPressure = r.getComputeMemUsedPercent() > weightTuner.getMemThreshold();
 
-        // Use bestKnownPrefill for replicas with no history so they compete fairly
-        // instead of being stuck with the cold-start default (often 2000ms).
-        double prefillMs = r.getTotalProcessed() > 0 ? r.getEwmPrefillMs() : bestKnownPrefill;
+        // Warmup blend: a brand-new replica's EWM is dominated by its first 1-5
+        // cold-load requests (~10s+ on CPU). Without this, the replica scores 4-5×
+        // worse than warm peers, no traffic flows to it, and its EWM never improves
+        // — the "cold-start lock-out" pattern. Blend toward bestKnownPrefill for the
+        // first WARMUP_REQUESTS so it gets fair traffic until its EWM stabilises.
+        long n = r.getTotalProcessed();
+        final long WARMUP_REQUESTS = 10;
+        double prefillMs;
+        if (n == 0) {
+            prefillMs = bestKnownPrefill;
+        } else if (n < WARMUP_REQUESTS) {
+            double ownWeight = (double) n / WARMUP_REQUESTS;
+            prefillMs = (1.0 - ownWeight) * bestKnownPrefill + ownWeight * r.getEwmPrefillMs();
+        } else {
+            prefillMs = r.getEwmPrefillMs();
+        }
+
+        // Anti-celebrity cap: prevent EWM lock-out where one replica gets so
+        // warm its EWM stays low forever and others get permanently shut out.
+        // Without this, a stale slow-replica EWM gives ~0% of softmax weight
+        // → no traffic → EWM never refreshes → permanent exclusion.
+        // Tightened from 3× to 1.5× so slow replicas keep getting probe traffic
+        // and their EWM can recover. The strategy still favours faster replicas
+        // but the gap above 1.5× best gets clamped — meaningful 25-50% spread
+        // even when one replica is genuinely 2-3× slower.
+        double maxPrefillContribution = bestKnownPrefill * 1.5;
+        prefillMs = Math.min(prefillMs, maxPrefillContribution);
 
         // Reward replicas that have been serving warm prompts recently:
-        // avgCachedTokens is the EWM of llama.cpp tokens_cached — real prefill savings.
+        // avgCachedTokens is the EWM of vLLM cached prompt tokens.
         double cacheTokenBonus = w.wCacheTokens() * r.getAvgCachedTokens();
 
         return w.wQueue() * effectiveQueue

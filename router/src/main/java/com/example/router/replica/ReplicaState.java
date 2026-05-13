@@ -27,12 +27,18 @@ public class ReplicaState {
     private volatile long   cacheHits       = 0;
     private volatile long   cacheMisses     = 0;
     private volatile long   totalProcessed  = 0;
-    private volatile double avgCachedTokens = 0.0;  // EWM tokens_cached per request
-    private volatile double slotUtilization = 0.0;  // fraction of llama.cpp slots busy
+    private volatile double avgCachedTokens = 0.0;  // EWM cached prompt tokens per request
+    private volatile double slotUtilization = 0.0;  // compatibility field: vLLM KV usage
     private volatile long   kvEvictions     = 0;
     private volatile double avgSlotImportance = 0.0;
     private volatile double ewmTimeToFirstTokenMs = 0.0;
-    private volatile String kvEvictionPolicy = "weighted";
+    private volatile String kvEvictionPolicy = "vllm-prefix-cache";
+    private volatile String backend = "vllm";
+    private volatile boolean kvTransferEnabled = false;
+    private volatile String kvTransferBackend = "none";
+    private volatile String kvTransferRole = "none";
+    private volatile double prefixCacheHitRate = 0.0;  // vLLM prefix cache hit rate gauge (0.0–1.0)
+    private volatile double cpuUsagePercent = 0.0;    // vLLM process CPU utilization (0.0–1.0)
 
     // Written by routing engine / proxy client (lock-free)
     private final AtomicLong activeRequests = new AtomicLong(0);
@@ -81,6 +87,12 @@ public class ReplicaState {
     public double getAvgSlotImportance() { return avgSlotImportance; }
     public double getEwmTimeToFirstTokenMs() { return ewmTimeToFirstTokenMs; }
     public String getKvEvictionPolicy() { return kvEvictionPolicy; }
+    public String getBackend() { return backend; }
+    public boolean isKvTransferEnabled() { return kvTransferEnabled; }
+    public String getKvTransferBackend() { return kvTransferBackend; }
+    public String getKvTransferRole() { return kvTransferRole; }
+    public double getPrefixCacheHitRate() { return prefixCacheHitRate; }
+    public double getCpuUsagePercent() { return cpuUsagePercent; }
     public AtomicLong getActiveRequests() { return activeRequests; }
     public long getTotalForwarded() { return totalForwarded.get(); }
 
@@ -93,7 +105,13 @@ public class ReplicaState {
                                 double avgCachedTokens, double slotUtilization,
                                 long kvEvictions, double avgSlotImportance,
                                 double ewmTimeToFirstTokenMs,
-                                String kvEvictionPolicy) {
+                                String kvEvictionPolicy,
+                                String backend,
+                                boolean kvTransferEnabled,
+                                String kvTransferBackend,
+                                String kvTransferRole,
+                                double prefixCacheHitRate,
+                                double cpuUsagePercent) {
         this.queueDepth       = queueDepth;
         this.runningRequests  = runningRequests;
         this.kvCacheUsedPercent = kvCacheUsedPercent;
@@ -108,7 +126,15 @@ public class ReplicaState {
         this.kvEvictions      = kvEvictions;
         this.avgSlotImportance = avgSlotImportance;
         this.ewmTimeToFirstTokenMs = ewmTimeToFirstTokenMs;
-        this.kvEvictionPolicy = kvEvictionPolicy != null ? kvEvictionPolicy : "weighted";
+        this.kvEvictionPolicy = kvEvictionPolicy != null ? kvEvictionPolicy : "vllm-prefix-cache";
+        this.backend = backend != null && !backend.isBlank() ? backend : "vllm";
+        this.kvTransferEnabled = kvTransferEnabled;
+        this.kvTransferBackend = kvTransferBackend != null && !kvTransferBackend.isBlank()
+                ? kvTransferBackend : "none";
+        this.kvTransferRole = kvTransferRole != null && !kvTransferRole.isBlank()
+                ? kvTransferRole : "none";
+        this.prefixCacheHitRate = prefixCacheHitRate;
+        this.cpuUsagePercent = cpuUsagePercent;
         this.consecutiveFailures = 0;
         this.healthy  = true;
         this.lastPollMs = System.currentTimeMillis();
@@ -125,6 +151,21 @@ public class ReplicaState {
 
     public void incrementActive() { activeRequests.incrementAndGet(); totalForwarded.incrementAndGet(); }
     public void decrementActive() { activeRequests.decrementAndGet(); }
+
+    /**
+     * Try to atomically reserve an in-flight slot, bounded by {@code maxInflight}.
+     * Returns true if the slot was claimed (caller must call {@link #decrementActive()}
+     * later); false if the replica was already at or above the cap.
+     */
+    public boolean tryIncrementActive(int maxInflight) {
+        long after = activeRequests.incrementAndGet();
+        if (after <= maxInflight) {
+            totalForwarded.incrementAndGet();
+            return true;
+        }
+        activeRequests.decrementAndGet();
+        return false;
+    }
 
     @Override
     public String toString() {

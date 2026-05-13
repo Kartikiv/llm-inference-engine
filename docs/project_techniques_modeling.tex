@@ -1,0 +1,491 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  urlcolor=blue!60!black,
+  citecolor=blue!60!black
+}
+
+\title{LLM Serving with Memory-Efficient Routing and Migration}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Problem Statement}
+
+Large language model (LLM) serving is constrained not only by model weights, but
+also by the key-value (KV) cache created during inference. For each active
+request, every generated token appends new keys and values to the cache. Thus,
+the KV cache grows with both sequence length and the number of concurrent
+requests. In multi-GPU serving, this creates a dynamic memory-placement problem:
+some GPUs may become KV-cache overloaded while other GPUs still have free memory.
+
+The goal of this project is to design and evaluate routing and migration
+strategies for multi-replica LLM serving. Given a set of serving replicas or GPUs
+$\mathcal{G}=\{1,\ldots,N\}$ and an incoming request $i$, the system must choose
+where the request should run:
+\begin{equation}
+  g_i(t) \in \mathcal{G}.
+\end{equation}
+The decision should minimize latency and active GPU usage while preserving enough
+memory for future KV-cache growth. The hard part is that request length, response
+length, and KV-cache growth are only partially known online.
+
+This project is motivated by the paper \textit{Mell: Memory-Efficient Large
+Language Model Serving via Multi-GPU KV Cache Management}~\cite{mell}. Mell
+observes that KV-cache imbalance across GPUs creates an opportunity: instead of
+activating more GPUs, the system can migrate running requests, including their
+KV state or their tokens, from overloaded GPUs to underloaded GPUs. The challenge
+is that migration itself is expensive, so a good scheduler must reduce active
+GPU count without causing excessive migration overhead.
+
+\section{Motivation}
+
+LLM inference has two phases. In the prefill phase, the model processes the input
+prompt and creates the initial KV cache. In the decoding phase, the model
+generates tokens one by one and appends to the existing KV cache:
+\begin{equation}
+  T_i = T_{\mathrm{prefill}}(p_i) + T_{\mathrm{decode}}(o_i),
+\end{equation}
+where $p_i$ is prompt length and $o_i$ is output length.
+
+The KV-cache memory used by request $i$ at time $t$ can be modeled as
+\begin{equation}
+  m_i(t) = \beta_i \cdot \ell_i(t),
+\end{equation}
+where $\ell_i(t)$ is the number of tokens already stored in the cache and
+$\beta_i$ is the per-token KV memory cost for the model. The total KV-cache load
+on GPU $g$ is
+\begin{equation}
+  M_g(t)=\sum_{i:g_i(t)=g} m_i(t).
+\end{equation}
+Each GPU has capacity $C_g$, so a feasible serving plan must satisfy
+\begin{equation}
+  M_g(t) \le C_g \qquad \forall g,t.
+\end{equation}
+
+Naive policies such as round-robin or least-queue do not reason about KV-cache
+memory. They may balance queue length while still creating memory fragmentation
+or cache imbalance. Mell addresses this by treating LLM serving as an online
+KV-cache scheduling problem: the scheduler should place and migrate requests so
+that fewer GPUs are needed, while migration frequency is controlled.
+
+\section{System Model}
+
+For each replica/GPU $g$, the router observes:
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Symbol & Meaning \\
+\midrule
+$q_g$ & queued requests \\
+$a_g$ & active/running requests \\
+$Q_g=q_g+a_g$ & effective queue length \\
+$M_g(t)$ & current KV-cache memory load \\
+$C_g$ & KV-cache memory capacity \\
+$u_g=M_g/C_g$ & KV-cache utilization \\
+$\hat{P}_g$ & exponentially weighted prefill latency \\
+$\hat{D}_g$ & exponentially weighted decode latency per output token \\
+$k_g$ & recent cached prompt tokens or prefix-cache reuse signal \\
+$b_g$ & whether real KV-transfer migration is supported \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The routing problem is to choose $g_i(t)$ for new requests and, when beneficial,
+change $g_i(t)$ for already-running requests through migration.
+
+\section{Mell: Memory-Efficient Multi-GPU KV-Cache Management}
+
+\subsection{What Mell Actually Does}
+
+Mell is not simply least-queue routing and it is not just knapsack eviction. Mell
+is a memory-efficient LLM serving system built around two ideas:
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Adaptive request migration}: when a request should move, Mell
+  chooses whether to migrate by transferring KV cache or by transferring tokens
+  and recomputing prefill at the destination.
+  \item \textbf{Online KV-cache scheduling}: Mell continuously assigns and
+  reassigns requests to GPUs so that the system uses fewer GPUs while limiting
+  migration frequency.
+\end{enumerate}
+
+Mell operates in epochs. At the beginning of each epoch, a monitor collects the
+state of each GPU: active requests, KV-cache memory usage, available memory, and
+resource conditions. It then computes a new placement plan and sends migration
+instructions to the serving instances.
+
+\subsection{Adaptive Migration: KV Migration vs Token Migration}
+
+Mell identifies two migration modes.
+
+\textbf{KV-cache migration} transfers the existing KV cache from source GPU $s$
+to destination GPU $d$. Its dominant cost is communication:
+\begin{equation}
+  C_{\mathrm{KV}}(i,s,d)
+  =
+  \frac{m_i(t)}{B_{s,d}},
+\end{equation}
+where $B_{s,d}$ is the effective bandwidth between GPUs $s$ and $d$. This avoids
+recomputing the prompt, but it can saturate inter-GPU or inter-node bandwidth.
+
+\textbf{Token migration} transfers the token history and recomputes the KV cache
+on the destination. Its dominant cost is computation:
+\begin{equation}
+  C_{\mathrm{tok}}(i,d)
+  =
+  \alpha_d \ell_i(t),
+\end{equation}
+where $\alpha_d$ is the prefill time per token on destination GPU $d$. This uses
+less network bandwidth, but it consumes compute and can interfere with normal
+decode work.
+
+The migration mode is selected by comparing both costs under resource boundaries:
+\begin{equation}
+  \mathrm{mode}(i)
+  =
+  \arg\min_{x\in\{\mathrm{KV},\mathrm{tok}\}} C_x(i)
+\end{equation}
+subject to
+\begin{equation}
+  \sum_{i\in\mathcal{M}_{\mathrm{KV}}} m_i(t) \le \Gamma_{\mathrm{comm}},
+  \qquad
+  \sum_{i\in\mathcal{M}_{\mathrm{tok}}} \ell_i(t) \le \Gamma_{\mathrm{comp}}.
+\end{equation}
+Here $\Gamma_{\mathrm{comm}}$ is the communication boundary and
+$\Gamma_{\mathrm{comp}}$ is the computation boundary profiled for the system.
+This is the paper's two-bin-packing view of migration: each migrating request
+must be packed into either the communication bin or the computation bin.
+
+\subsection{Online KV-Cache Scheduling}
+
+Mell models online scheduling as maintaining a feasible allocation:
+\begin{equation}
+  \sum_{i:g_i(t)=g} m_i(t) \le C_g
+  \qquad \forall g,t,
+\end{equation}
+while minimizing the number of active GPUs:
+\begin{equation}
+  \min \sum_{g\in\mathcal{G}} y_g(t),
+  \qquad
+  y_g(t)=
+  \begin{cases}
+    1, & \exists i: g_i(t)=g,\\
+    0, & \mathrm{otherwise}.
+  \end{cases}
+\end{equation}
+The online difficulty is that the scheduler does not know all future arrivals,
+departures, or response lengths.
+
+Mell classifies requests by KV-cache size. Let $C$ be the KV-cache capacity of a
+GPU and let $m_i(t)$ be the current memory footprint of request $i$. A simplified
+classification is:
+\begin{equation}
+  \mathrm{type}(i,t)=
+  \begin{cases}
+    L, & m_i(t) > C/2,\\
+    M, & C/3 < m_i(t) \le C/2,\\
+    S, & C/4 < m_i(t) \le C/3,\\
+    T, & m_i(t) \le C/4.
+  \end{cases}
+\end{equation}
+The paper uses these request-size classes to reason about packing structure.
+GPUs are also categorized by the largest request type they currently host
+($L$-GPU, $M$-GPU, $S$-GPU, or $T$-GPU).
+
+The scheduler reacts to three events:
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Arrival}: allocate the new request to a GPU with enough free
+  KV-cache memory, using priority rules to reduce fragmentation.
+  \item \textbf{Departure}: release memory and optionally refill fragmented
+  space by moving compatible requests from other GPUs.
+  \item \textbf{Update}: when a running request grows and changes class, migrate
+  or reallocate requests if a GPU would become overloaded.
+\end{enumerate}
+
+This is the real meaning of Mell's bin-packing logic: it is online placement and
+repacking of dynamically growing KV-cache objects, not cache eviction and not
+ordinary request routing only.
+
+\subsection{Operation Batching}
+
+If each arrival, departure, or update immediately triggers migrations, the system
+can migrate the same request multiple times. Mell batches operations:
+\begin{equation}
+  \mathcal{B}_t =
+  \mathcal{A}_t \cup \mathcal{D}_t \cup \mathcal{U}_t,
+\end{equation}
+where $\mathcal{A}_t$, $\mathcal{D}_t$, and $\mathcal{U}_t$ are arrival,
+departure, and update operations in the epoch. Instead of executing every
+intermediate migration, Mell first computes the final target placement and then
+removes unnecessary movements:
+\begin{equation}
+  \mathcal{M}^{*}_t =
+  \mathrm{reduce}\left(
+  \mathrm{migrations}(\mathcal{B}_t)
+  \right).
+\end{equation}
+This lowers migration frequency while preserving the memory-packing benefits.
+
+\section{Project Routing Techniques}
+
+The project implements several strategies in the router. The names below match
+the code and UI strategy names.
+
+\subsection{\texttt{least-queue}}
+
+\texttt{least-queue} is a power-of-two-choices baseline. It samples two replicas
+$g_1$ and $g_2$ and chooses the one with the smaller effective queue:
+\begin{equation}
+  g^* =
+  \begin{cases}
+    g_1, & Q_{g_1}\le Q_{g_2},\\
+    g_2, & Q_{g_2}<Q_{g_1}.
+  \end{cases}
+\end{equation}
+This is fast and stable, but it ignores KV-cache memory, prefix locality, and
+migration cost.
+
+\subsection{\texttt{cache-affinity}}
+
+\texttt{cache-affinity} routes similar prefixes to the same replica. Let
+$H(s_i)$ be a hash of the prompt prefix. The preferred replica is
+\begin{equation}
+  g_{\mathrm{pref}} = H(s_i) \bmod N.
+\end{equation}
+The router uses $g_{\mathrm{pref}}$ only if it is not overloaded:
+\begin{equation}
+  Q_{g_{\mathrm{pref}}}
+  \le \alpha \left(\frac{1}{N}\sum_{g=1}^{N}Q_g\right)+1.
+\end{equation}
+If the preferred replica is overloaded, the router falls back to
+\texttt{intelligent}. This strategy is useful for repeated system prompts,
+conversation prefixes, and retrieval templates.
+
+\subsection{\texttt{intelligent}}
+
+\texttt{intelligent} scores each replica using queue pressure, prompt cost,
+observed prefill latency, output length, memory pressure, and cache-reuse
+signals:
+\begin{align}
+  S(g,i) ={}&
+  w_Q Q_g
+  + w_P p_i(1-\rho_{g,i})
+  + w_E \hat{P}_g
+  + w_O o_i \nonumber\\
+  &+ w_M \mathbf{1}[u_g>\tau_M]
+  - w_A \mathbf{1}[g=g_{\mathrm{pref}}]
+  - w_K k_g.
+\end{align}
+Here $\rho_{g,i}$ is the estimated cache-hit fraction if request $i$ is assigned
+to replica $g$. The selected replica is sampled from a softmax over the negative
+scores:
+\begin{equation}
+  \Pr(g\mid i)
+  =
+  \frac{\exp(-(S(g,i)-S_{\min})/\theta)}
+       {\sum_{h\in\mathcal{G}}\exp(-(S(h,i)-S_{\min})/\theta)}.
+\end{equation}
+This avoids sending all traffic to one replica when several replicas have nearly
+equivalent scores.
+
+\subsection{\texttt{mell}}
+
+\texttt{mell} is the project's Mell-inspired strategy. It uses
+\texttt{intelligent} to choose a primary replica and then evaluates whether a
+Mell-style migration/reroute is worthwhile.
+
+First, the primary is chosen:
+\begin{equation}
+  g_p = \mathrm{Intelligent}(i).
+\end{equation}
+Migration is considered only if the primary is under high KV pressure:
+\begin{equation}
+  u_{g_p}\ge \tau_{\mathrm{high}}.
+\end{equation}
+A target GPU $g$ is eligible only if it has low KV pressure and real KV-transfer
+support:
+\begin{equation}
+  g\in\mathcal{T}
+  \iff
+  g\neq g_p,\quad
+  u_g < \tau_{\mathrm{low}},\quad
+  b_g=1.
+\end{equation}
+
+The cost of staying on the primary is modeled as expected queue wait:
+\begin{equation}
+  C_{\mathrm{stay}}(g_p,i)
+  =
+  \frac{Q_{g_p}}{\max(1,c_{g_p})}
+  \left(\hat{P}_{g_p}+\hat{D}_{g_p}\bar{o}\right),
+\end{equation}
+where $c_{g_p}$ is the observed parallelism/running-request count and $\bar{o}$
+is a calibration value for output length.
+
+The migration cost is modeled as reduced prefill or transfer cost:
+\begin{equation}
+  C_{\mathrm{mig}}(g,i)
+  =
+  p_i \left(\frac{\hat{P}_g}{p_0}\right)\gamma,
+\end{equation}
+where $p_0$ is a baseline prompt length and $\gamma$ is the migration cost ratio.
+The target is
+\begin{equation}
+  g_m=\arg\min_{g\in\mathcal{T}} C_{\mathrm{mig}}(g,i).
+\end{equation}
+The final decision is
+\begin{equation}
+  g^* =
+  \begin{cases}
+    g_m, & C_{\mathrm{stay}}(g_p,i)>C_{\mathrm{mig}}(g_m,i),\\
+    g_p, & \mathrm{otherwise}.
+  \end{cases}
+\end{equation}
+
+This distinction matters: in the current vLLM-only project, normal vLLM prefix
+caching is local to a process. The project only counts a real Mell migration when
+the backend advertises KV-transfer support. Without that, \texttt{mell} behaves
+as cache-aware routing plus migration accounting, not fake cross-replica KV
+movement.
+
+\subsection{\texttt{mell-bin-pack}}
+
+\texttt{mell-bin-pack} is the project's router-level approximation of Mell's
+memory-packing scheduler. It is not the full paper scheduler, because the project
+does not directly control all vLLM internal KV blocks. Instead, it estimates
+whether a request fits into each replica's remaining memory-like and compute-like
+budget.
+
+For request $i$, estimated memory and compute demand are:
+\begin{equation}
+  R^M_i = p_i + 0.35o_i,
+  \qquad
+  R^F_i = 0.65p_i + o_i.
+\end{equation}
+For replica $g$, estimated used budgets are:
+\begin{equation}
+  U^M_g = u_g B^M + 512a_g + 128q_g,
+\end{equation}
+\begin{equation}
+  U^F_g = 512c_g + 384a_g + 96q_g.
+\end{equation}
+The remaining budgets are:
+\begin{equation}
+  L^M_g=B^M-U^M_g,\qquad L^F_g=B^F-U^F_g.
+\end{equation}
+The request fits if
+\begin{equation}
+  R^M_i\le L^M_g
+  \quad\mathrm{and}\quad
+  R^F_i\le L^F_g.
+\end{equation}
+The normalized waste is:
+\begin{equation}
+  W_g =
+  \frac{\max(0,L^M_g-R^M_i)}{B^M}
+  +
+  \frac{\max(0,L^F_g-R^F_i)}{B^F}.
+\end{equation}
+If the request does not fit, the router adds an overload penalty:
+\begin{equation}
+  O_g =
+  10+
+  \frac{\max(0,R^M_i-L^M_g)}{B^M}
+  +
+  \frac{\max(0,R^F_i-L^F_g)}{B^F}.
+\end{equation}
+If it fits, $O_g=0$. The cache bonus and queue penalty are:
+\begin{equation}
+  A_g=\min\left(0.25,\frac{k_g}{\max(1,p_i)}\right),
+  \qquad
+  L_g=0.08Q_g.
+\end{equation}
+The final \texttt{mell-bin-pack} score is:
+\begin{equation}
+  B(g,i)=O_g+W_g+L_g-A_g.
+\end{equation}
+The selected replica is:
+\begin{equation}
+  g^*=\arg\min_{g\in\mathcal{G}}B(g,i).
+\end{equation}
+
+The purpose is to approximate Mell's core goal: reduce fragmentation and keep
+active replicas usefully full, while avoiding replicas whose memory or compute
+budget is too tight for the request.
+
+\section{Baselines and Naming}
+
+The paper compares Mell against three baseline scheduling names:
+\begin{center}
+\small
+\begin{tabular}{@{}p{0.16\linewidth}p{0.72\linewidth}@{}}
+\toprule
+Name & Meaning \\
+\midrule
+BF & Best-Fit placement: place each request on the GPU with the least sufficient free memory; no running-request migration. \\
+WF & Worst-Fit placement: place each request on the GPU with the most free memory; no running-request migration. \\
+LB & Load-Balancing migration baseline inspired by systems such as Llumnix; supports migration but mainly balances high-load and low-load GPUs. \\
+Mell & Memory-efficient scheduling with adaptive migration and online KV-cache packing. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The project strategy names are different because they are router strategies:
+\texttt{least-queue}, \texttt{cache-affinity}, \texttt{intelligent},
+\texttt{mell}, and \texttt{mell-bin-pack}. The \texttt{mell} and
+\texttt{mell-bin-pack} strategies are inspired by Mell, but they are implemented
+at the router/vLLM-adapter level.
+
+\section{Conclusion}
+
+The core problem is memory-efficient LLM serving under dynamic KV-cache growth.
+Mell shows that request migration can reduce GPU demand when KV-cache load is
+imbalanced, but migration must be controlled because it consumes either
+communication bandwidth or compute. The paper's main ideas are adaptive
+migration between KV-transfer and token-transfer modes, online KV-cache
+scheduling, request-size classes, operation batching, and migration limits.
+
+This project implements a vLLM-backed experimental system that compares multiple
+routing strategies. \texttt{least-queue} is a load-balancing baseline,
+\texttt{cache-affinity} improves prefix reuse, \texttt{intelligent} combines
+load/cache/memory signals, \texttt{mell} adds a migration cost-benefit decision,
+and \texttt{mell-bin-pack} approximates Mell's packing logic at the router level.
+The important contribution is not ordinary queue routing; it is the attempt to
+make placement decisions aware of KV-cache memory, prefix reuse, and migration
+cost.
+
+\section{Future Work}
+
+The main next step is to connect the project to a real vLLM KV-transfer or
+disaggregated-prefill backend so that \texttt{mell} can trigger actual
+cross-replica KV movement instead of only gated migration accounting. The second
+step is to replace heuristic budget estimates in \texttt{mell-bin-pack} with
+calibrated measurements from the serving backend. Finally, the evaluation should
+be expanded to larger GPU-backed models, longer traces, real chatbot workloads,
+and direct comparisons against BF, WF, LB, vLLM prefix caching, and Mell-style
+online scheduling.
+
+\begin{thebibliography}{9}
+\bibitem{mell}
+Q. Liu, Z. Hong, P. Li, F. Chen, and S. Guo.
+\newblock \textit{Mell: Memory-Efficient Large Language Model Serving via Multi-GPU KV Cache Management}.
+\newblock arXiv:2501.06709, 2025.
+
+\bibitem{vllm}
+W. Kwon et al.
+\newblock \textit{Efficient Memory Management for Large Language Model Serving with PagedAttention}.
+\newblock SOSP, 2023.
+\end{thebibliography}
+
+\end{document}

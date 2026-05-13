@@ -5,6 +5,9 @@ metadata:
 spec:
   serviceName: llm-replica
   replicas: 2
+  # Parallel: scale up/down all pods at once instead of one-at-a-time.
+  # HPA-driven scale-ups no longer serialize behind vLLM cold-start.
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       app: llm-replica
@@ -17,11 +20,21 @@ spec:
         prometheus.io/path: "/actuator/prometheus"
         prometheus.io/port: "8081"
     spec:
+      # Strict pinning to dedicated replica nodes (workload=replicas).
+      # The previous topologySpreadConstraints let replicas spill onto the
+      # control node, which OOM'd the kubelet under load. With 2 dedicated
+      # replica VMs (4 vCPU / 16 GB each), we get clean isolation: control
+      # plane never competes with vLLM for CPU/RAM.
       affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: workload
+                    operator: In
+                    values: ["replicas"]
+        # Soft anti-affinity so HPA-spawned pods prefer the less-loaded node.
         podAntiAffinity:
-          # Prefer to land on a node that has no other llm-replica pod.
-          # Soft (preferredDuringScheduling) so HPA can still exceed 2 replicas
-          # when both nodes are already occupied — it just accepts the co-location.
           preferredDuringSchedulingIgnoredDuringExecution:
             - weight: 100
               podAffinityTerm:
@@ -29,95 +42,70 @@ spec:
                   matchLabels:
                     app: llm-replica
                 topologyKey: kubernetes.io/hostname
-      # Download the GGUF model once into a shared PVC before any container starts.
-      # The model file is checked before downloading so pod restarts are instant.
-      initContainers:
-        - name: download-model
-          image: alpine:latest
-          command:
-            - sh
-            - -c
-            - |
-              set -e
-              if [ -f /models/model.gguf ]; then
-                echo "Model already cached — skipping download."
-                exit 0
-              fi
-              apk add --no-cache wget
-              echo "Downloading qwen2.5-0.5b-instruct-q4_k_m.gguf (~400 MB)..."
-              wget -O /models/model.gguf \
-                "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
-              echo "Model ready."
-          volumeMounts:
-            - name: ollama-models
-              mountPath: /models
-          resources:
-            requests:
-              memory: "256Mi"
-              cpu: "250m"
-
       containers:
-        # ── llama.cpp server — gives us real KV-cache slot control ──────────
-        #
-        # Key flags:
-        #   --parallel 4        → 4 independent KV-cache slots
-        #   --cont-batching     → continuous batching for concurrent requests
-        #   -c 2048             → context window per slot (KV cache depth)
-        #   --cache-type-k q8_0 → quantised KV cache: half the memory, same quality
-        #   -n -1               → no global token limit (controlled per-request)
-        #
-        # API used by replica-sim:
-        #   POST /completion { prompt, n_predict, cache_prompt:true, id_slot, stream }
-        #   Response: { content, tokens_cached, timings.{prompt_ms, predicted_ms} }
-        #
         - name: llama-server
-          image: DOCKER_USER/llm-llama-server:latest
-          imagePullPolicy: Always
-          command:
-            - /usr/local/bin/llama-server
-            - -m
-            - /models/model.gguf
+          image: ghcr.io/ggml-org/llama.cpp:server
+          imagePullPolicy: IfNotPresent
+          # llama.cpp-server with --parallel N gives N independent KV-cache slots.
+          # Each slot retains the K/V tensors from its last request, so when a
+          # subsequent request shares a long prefix, prefill is skipped for those
+          # tokens. The replica sidecar's KVSlotScheduler picks the slot whose
+          # cached prefix best matches the new prompt (id_slot in the request).
+          # Switched from vLLM because vLLM CPU+INT8 in v0.20.2 doesn't actually
+          # deliver prefix-cache hits — prefix_cache_hits_total stayed at 0.0
+          # across thousands of requests. llama.cpp returns a real tokens_cached
+          # field per response, so cache metrics on the dashboard finally work.
+          args:
+            - -hf
+            - Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M
+            - -c
+            - "4096"          # context size per slot
+            - --parallel
+            - "4"             # 4 KV-cache slots → KVSlotScheduler can pick best match
             - --host
             - "0.0.0.0"
             - --port
             - "8080"
-            - --parallel
-            - "2"
-            - --cont-batching
-            - -c
-            - "8192"
-            - --cache-type-k
-            - q8_0
-            - -n
-            - "-1"
-            - --threads
-            - "2"
+            - --metrics       # exposes Prometheus /metrics
+            - -t              # threads
+            - "3"             # leaves 1 vCPU for the replica sidecar + OS
+          env:
+            - name: LLAMA_CACHE
+              value: /models
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models
           ports:
             - containerPort: 8080
-          volumeMounts:
-            - name: ollama-models
-              mountPath: /models
           resources:
             requests:
-              cpu: "1"
-              memory: "2Gi"
+              cpu: "300m"
+              memory: "512Mi"
+            # llama.cpp Q4_K_M Qwen 0.5B: ~370 MB weights + ~200 MB runtime +
+            # 4 × 1024-token KV slots ≈ ~1.2 GB peak. 2 GiB gives 60% headroom.
+            # No torch.compile spike to worry about (llama.cpp is a single C++
+            # binary; no Python, no inductor, no /dev/shm IPC needed).
             limits:
-              cpu: "2"
-              memory: "4Gi"
+              cpu: "3"
+              memory: "2Gi"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 5
+            failureThreshold: 60   # 15s + 60×5s = ~5 min for HF download + model load
           readinessProbe:
             httpGet:
               path: /health
               port: 8080
-            initialDelaySeconds: 10
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /health
               port: 8080
-            initialDelaySeconds: 30
             periodSeconds: 10
 
-        # ── replica-sim — KV-slot scheduler + self-registration ─────────────
         - name: replica
           image: DOCKER_USER/llm-replica:latest
           ports:
@@ -134,11 +122,11 @@ spec:
             - name: REPLICA_PORT
               value: "8081"
             - name: LLAMA_URL
-              value: "http://localhost:8080"    # llama.cpp server on same pod
+              value: "http://localhost:8080"
             - name: LLAMA_NUM_SLOTS
-              value: "2"                        # must match --parallel above
+              value: "4"
             - name: KV_EVICTION_POLICY
-              value: "knapsack"
+              value: "weighted"
             - name: KAFKA_BOOTSTRAP_SERVERS
               value: "kafka-0.kafka:9092"
             - name: KAFKA_ENABLED
@@ -160,34 +148,44 @@ spec:
                 -jar /app/app.jar
           resources:
             requests:
-              cpu: "250m"
+              cpu: "200m"
               memory: "256Mi"
             limits:
-              cpu: "1"
-              memory: "512Mi"
+              cpu: "500m"
+              # Must exceed -Xmx512m + JVM off-heap overhead. 384Mi limit was
+              # below the heap ceiling and got OOMKilled the moment the heap
+              # grew past it during normal polling. 768Mi gives ~256Mi headroom
+              # for direct buffers, metaspace, and thread stacks.
+              memory: "768Mi"
           readinessProbe:
             httpGet:
               path: /health
               port: 8081
-            initialDelaySeconds: 15
+            initialDelaySeconds: 10
             periodSeconds: 5
+            failureThreshold: 60
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8081
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 60
           livenessProbe:
             httpGet:
               path: /health
               port: 8081
-            initialDelaySeconds: 30
+            initialDelaySeconds: 5
             periodSeconds: 10
-
-      volumes: []
-
-  volumeClaimTemplates:
-    - metadata:
-        name: ollama-models
-      spec:
-        accessModes: ["ReadWriteOnce"]
-        resources:
-          requests:
-            storage: 5Gi
+            failureThreshold: 3
+      volumes:
+        # Shared GGUF model cache: first pod on each node downloads the model
+        # once via `-hf` flag, subsequent pods reuse the cached file from the
+        # node's local disk. ~370 MB for Qwen2.5-0.5B-Instruct-Q4_K_M.
+        - name: model-cache
+          hostPath:
+            path: /var/cache/llama-cpp
+            type: DirectoryOrCreate
 ---
 apiVersion: v1
 kind: Service
@@ -210,21 +208,28 @@ spec:
     apiVersion: apps/v1
     kind: StatefulSet
     name: llm-replica
+  # Two dedicated 4 vCPU / 16 GiB replica nodes. Baseline = 1 pod per node
+  # (each gets full 4-core CPU → ~2s per request). When CPU > 80%, HPA can
+  # double to 4 pods (2 per node, sharing 4 cores) → 2× throughput at the
+  # cost of ~2× per-request latency. With cpu request=400m, the scheduler
+  # can fit 2 pods per node without resource contention at the request level.
+  # The previous max=2 disabled scaling entirely, which is why HPA showed
+  # "ScalingLimited: TooManyReplicas" even at 184% CPU.
   minReplicas: 2
-  maxReplicas: 10
+  maxReplicas: 4
   metrics:
     - type: Resource
       resource:
         name: cpu
         target:
           type: Utilization
-          averageUtilization: 70
+          averageUtilization: 80
   behavior:
     scaleUp:
-      stabilizationWindowSeconds: 30
+      stabilizationWindowSeconds: 90
       policies:
         - type: Pods
-          value: 2
+          value: 1
           periodSeconds: 60
     scaleDown:
-      stabilizationWindowSeconds: 120
+      stabilizationWindowSeconds: 300

@@ -129,8 +129,9 @@ function ReplicaCard({ r, onDrain, onEnable }) {
         <Pill label="Cached tok"   value={Math.round(r.avgCachedTokens || 0)} color="var(--green)" />
         <Pill label="Slot util"    value={fmtPct((r.slotUtilization || 0))} color={r.slotUtilization > 0.75 ? 'var(--red)' : undefined} />
         <Pill label="TTFT"         value={fmtMs(r.ewmTimeToFirstTokenMs || 0)} color="var(--indigo-l)" />
-        <Pill label="Evictions"    value={(r.kvEvictions || 0).toLocaleString()} color={r.kvEvictions > 0 ? 'var(--yellow)' : undefined} />
-        <Pill label="Policy"       value={r.kvEvictionPolicy || 'weighted'} color="var(--dim)" />
+        <Pill label="Prefix hit"   value={fmtPct(r.prefixCacheHitRate || 0)} color={r.prefixCacheHitRate > 0.5 ? 'var(--green)' : undefined} />
+        <Pill label="CPU"          value={fmtPct(r.cpuUsagePercent || 0)} color={r.cpuUsagePercent > 0.8 ? 'var(--red)' : r.cpuUsagePercent > 0.5 ? 'var(--yellow)' : undefined} />
+        <Pill label="Backend"      value={r.backend || 'vllm'} color="var(--dim)" />
       </div>
 
       {/* Cache hit bar */}
@@ -142,14 +143,21 @@ function ReplicaCard({ r, onDrain, onEnable }) {
         <MiniBar pct={hitRate || 0} color="var(--green)" />
       </div>
 
-      {/* KV + GPU bars */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+      {/* KV + CPU + Compute mem bars */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '.7rem' }}>
             <span style={{ color: 'var(--dim)' }}>KV fill</span>
             <span style={{ fontWeight: 600 }}>{fmtPct(r.kvCacheUsedPercent)}</span>
           </div>
           <MiniBar pct={r.kvCacheUsedPercent || 0} color="var(--indigo-l)" />
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '.7rem' }}>
+            <span style={{ color: 'var(--dim)' }}>CPU</span>
+            <span style={{ fontWeight: 600, color: r.cpuUsagePercent > 0.8 ? 'var(--red)' : r.cpuUsagePercent > 0.5 ? 'var(--yellow)' : undefined }}>{fmtPct(r.cpuUsagePercent)}</span>
+          </div>
+          <MiniBar pct={r.cpuUsagePercent || 0} color={r.cpuUsagePercent > 0.8 ? 'var(--red)' : r.cpuUsagePercent > 0.5 ? 'var(--yellow)' : 'var(--green)'} />
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '.7rem' }}>
@@ -434,7 +442,7 @@ function LoadTest() {
         <div style={{ display:'flex', gap:6 }}>
           <button className="btn" onClick={clearCache} disabled={running}
             style={{ fontSize:'.72rem', padding:'5px 12px', color:'var(--yellow)', borderColor:'var(--yellow)' }}
-            title="Erase llama.cpp KV cache on all replicas — next run starts cold">
+            title="Reset vLLM prefix cache on all replicas; next run starts cold">
             Clear Cache
           </button>
           <button className="btn btn-danger" onClick={run} disabled={running} style={{ minWidth:80 }}>
@@ -606,7 +614,7 @@ function MellControls() {
             <div key={e.replica} style={{ background:'rgba(0,0,0,.22)', border:'1px solid var(--bd)', borderRadius:8, padding:'8px 10px' }}>
               <div style={{ fontFamily:'JetBrains Mono,monospace', fontWeight:700, color:'var(--indigo-l)', fontSize:'.76rem' }}>{e.replica}</div>
               <div style={{ fontSize:'.68rem', color:'var(--dim)', marginTop:4 }}>NIC {e.routerToReplicaGbps} Gbps · service {e.replicaServiceGbps} Gbps</div>
-              <div style={{ fontSize:'.68rem', color:'var(--dim)' }}>queue {e.queueDepth} · slot {fmtPct(e.slotUtilization)}</div>
+              <div style={{ fontSize:'.68rem', color:'var(--dim)' }}>queue {e.queueDepth} · KV {fmtPct(e.slotUtilization)}</div>
             </div>
           ))}
         </div>

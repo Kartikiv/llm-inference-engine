@@ -69,14 +69,13 @@ spec:
         app: llm-frontend
     spec:
       affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              podAffinityTerm:
-                labelSelector:
-                  matchLabels:
-                    app: llm-replica
-                topologyKey: kubernetes.io/hostname
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: workload
+                    operator: In
+                    values: ["control"]
       containers:
         - name: frontend
           image: DOCKER_USER/llm-frontend:latest   # filled in by deploy.sh

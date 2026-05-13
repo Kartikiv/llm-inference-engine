@@ -12,7 +12,7 @@ FROM eclipse-temurin:21-jre-jammy
 WORKDIR /app
 COPY --from=build /workspace/replica-sim/target/replica-sim-0.0.1-SNAPSHOT.jar app.jar
 
-# REPLICA_ID, REPLICA_PORT, and LLAMA_URL are injected by the runtime.
+# REPLICA_ID, REPLICA_PORT, and VLLM_URL are injected by the runtime.
 EXPOSE ${REPLICA_PORT:-8081}
 
 ENTRYPOINT ["java", \

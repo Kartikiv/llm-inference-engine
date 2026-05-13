@@ -97,7 +97,7 @@ public class StatsPoller {
         if (!replica.isDynamic()) return;
         if (replica.getConsecutiveFailures() < AUTO_EVICT_THRESHOLD) return;
         // Grace period: never evict within 2 minutes of registration.
-        // New HPA-scaled pods take 30-60 s for llama-server to load the model;
+        // New HPA-scaled pods can take 30-60 s for vLLM to load the model;
         // without this guard they would be evicted after only ~3 s of poll failures.
         if (System.currentTimeMillis() - replica.getRegisteredAtMs() < 120_000) return;
         // Guard: try removing (registry.removeReplica is idempotent on missing id)
@@ -130,7 +130,13 @@ public class StatsPoller {
                     node.path("kvEvictions").asLong(0),
                     node.path("avgSlotImportance").asDouble(0.0),
                     node.path("ewmTimeToFirstTokenMs").asDouble(0.0),
-                    node.path("kvEvictionPolicy").asText("weighted")
+                    node.path("kvEvictionPolicy").asText("vllm-prefix-cache"),
+                    node.path("backend").asText("vllm"),
+                    node.path("kvTransferEnabled").asBoolean(false),
+                    node.path("kvTransferBackend").asText("none"),
+                    node.path("kvTransferRole").asText("none"),
+                    node.path("prefixCacheHitRate").asDouble(0.0),
+                    node.path("cpuUsagePercent").asDouble(0.0)
             );
         } catch (Exception e) {
             replica.recordPollFailure();

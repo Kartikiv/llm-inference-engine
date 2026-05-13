@@ -21,9 +21,10 @@ import java.util.concurrent.atomic.DoubleAdder;
  * a cost-benefit check determines whether migrating the request to a less-loaded
  * replica is cheaper than waiting in queue on the primary.
  *
- * With llama.cpp there is no cross-server KV tensor transfer API, so migration
- * is implemented as transparent re-routing: the target re-prefills the prompt,
- * potentially with partial savings from its own prefix-matched KV slot cache.
+ * Migration is only executed when the chosen target advertises backend KV
+ * transfer support, such as vLLM disaggregated prefill. Replicas without a KV
+ * transfer path remain eligible for primary selection but are not counted as
+ * migration targets.
  *
  * Migration triggers when:
  *   1. primary.slotUtilization > KV_HIGH_THRESHOLD (0.80)
@@ -62,19 +63,20 @@ public class MELLStrategy implements RoutingStrategy {
         if (decision.shouldMigrate()) {
             migrationsEvaluated.incrementAndGet();
             migrationsExecuted.incrementAndGet();
-            double saved = decision.stayCostMs() - decision.rerouteCostMs();
+            double saved = decision.stayCostMs() - decision.migrationCostMs();
             estimatedSavedMs.add(saved);
-            log.info("MELL migrate: {} → {} (stayCost={:.0f}ms migCost={:.0f}ms savedEst={:.0f}ms)",
+            log.info("MELL migrate via {}: {} → {} (stayCost={:.0f}ms transferCost={:.0f}ms savedEst={:.0f}ms)",
+                    decision.target().getKvTransferBackend(),
                     primary.getId(), decision.target().getId(),
-                    decision.stayCostMs(), decision.rerouteCostMs(), saved);
+                    decision.stayCostMs(), decision.migrationCostMs(), saved);
             return decision.target();
         }
 
         if (decision.stayCostMs() > 0) {
             // Evaluated but not worth migrating (no suitable target or cost was higher)
             migrationsEvaluated.incrementAndGet();
-            log.debug("MELL no-migrate: {} (stayCost={:.0f}ms migCost={:.0f}ms)",
-                    primary.getId(), decision.stayCostMs(), decision.rerouteCostMs());
+            log.debug("MELL no-migrate: {} (stayCost={:.0f}ms migrationCost={:.0f}ms)",
+                    primary.getId(), decision.stayCostMs(), decision.migrationCostMs());
         }
 
         return primary;

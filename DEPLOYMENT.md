@@ -12,7 +12,7 @@ The repository no longer tracks host IPs, SSH key paths, or personal aliases. Co
 ### Prerequisites
 
 - Docker with Compose support
-- a GGUF model file available on the host
+- Docker/Kubernetes nodes with enough disk to pull the vLLM CPU image and small Hugging Face model
 
 ### Setup
 
@@ -22,8 +22,7 @@ The repository no longer tracks host IPs, SSH key paths, or personal aliases. Co
    cp .env.example .env
    ```
 
-2. Place a GGUF model at the path referenced by `MODEL_PATH` in `.env`.
-   The default is `./models/model.gguf`, which is ignored by Git.
+2. The default model is `Qwen/Qwen2.5-0.5B-Instruct`. Override `VLLM_MODEL_ID` in `.env` if needed.
 
 3. Start the stack:
 
@@ -44,12 +43,24 @@ The repository no longer tracks host IPs, SSH key paths, or personal aliases. Co
 - Prometheus: `http://localhost:9090` when the `observability` profile is enabled
 - Grafana: `http://localhost:3001` when the `observability` profile is enabled
 
+### vLLM runtime
+
+The local stack starts one `vllm/vllm-openai-cpu` service per replica and sets:
+
+```bash
+VLLM_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct
+VLLM_URL=http://vllm-N:8000
+VLLM_MODEL_NAME=local-qwen-small
+```
+
+For real MELL migration accounting, `VLLM_KV_TRANSFER_ENABLED=true` should only be set when the target vLLM endpoint is backed by a real KV-transfer connector, such as a disaggregated prefill deployment. Plain vLLM prefix caching is useful, but it is not cross-replica KV migration.
+
 ## Kubernetes
 
 Kubernetes deployment uses:
 
 - `llm-router` deployment
-- `llm-replica` StatefulSet with a `llama.cpp` sidecar per pod
+- `llm-replica` StatefulSet with a vLLM sidecar per pod
 - Kafka for the async routing path
 - frontend deployment proxied to the router service
 

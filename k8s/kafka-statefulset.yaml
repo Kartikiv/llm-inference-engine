@@ -13,6 +13,14 @@ spec:
       labels:
         app: kafka
     spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: workload
+                    operator: In
+                    values: ["control"]
       containers:
         - name: kafka
           image: apache/kafka:3.9.0

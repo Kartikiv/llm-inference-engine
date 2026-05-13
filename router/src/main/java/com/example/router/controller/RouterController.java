@@ -283,6 +283,12 @@ public class RouterController {
                     m.put("avgSlotImportance", r.getAvgSlotImportance());
                     m.put("ewmTimeToFirstTokenMs", r.getEwmTimeToFirstTokenMs());
                     m.put("kvEvictionPolicy",  r.getKvEvictionPolicy());
+                    m.put("backend",           r.getBackend());
+                    m.put("kvTransferEnabled", r.isKvTransferEnabled());
+                    m.put("kvTransferBackend", r.getKvTransferBackend());
+                    m.put("kvTransferRole",    r.getKvTransferRole());
+                    m.put("prefixCacheHitRate", r.getPrefixCacheHitRate());
+                    m.put("cpuUsagePercent",   r.getCpuUsagePercent());
                     m.put("totalProcessed",    r.getTotalProcessed());
                     m.put("consecutiveFailures", r.getConsecutiveFailures());
                     m.put("lastPollMs",        r.getLastPollMs());

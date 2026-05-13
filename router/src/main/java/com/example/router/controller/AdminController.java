@@ -317,6 +317,12 @@ public class AdminController {
         map.put("kvEvictions", r.getKvEvictions());
         map.put("avgSlotImportance", r.getAvgSlotImportance());
         map.put("kvEvictionPolicy", r.getKvEvictionPolicy());
+        map.put("backend", r.getBackend());
+        map.put("kvTransferEnabled", r.isKvTransferEnabled());
+        map.put("kvTransferBackend", r.getKvTransferBackend());
+        map.put("kvTransferRole", r.getKvTransferRole());
+        map.put("prefixCacheHitRate", r.getPrefixCacheHitRate());
+        map.put("cpuUsagePercent", r.getCpuUsagePercent());
         map.put("totalForwarded", r.getTotalForwarded());
         map.put("consecutiveFailures", r.getConsecutiveFailures());
         if (message != null) map.put("message", message);

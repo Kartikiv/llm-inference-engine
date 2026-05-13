@@ -5,20 +5,21 @@ import com.example.router.replica.ReplicaState;
 import com.example.router.routing.RoutingStrategy;
 
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.DoubleAdder;
 
 /**
  * Greedy bin-packing strategy for the router.
  *
- * This does not batch inside llama.cpp. Instead, it chooses the replica whose
+ * This does not batch inside vLLM. Instead, it chooses the replica whose
  * estimated remaining compute/memory bin best fits the incoming request. The
  * strategy is useful as a router-level approximation of max-compute packing:
  * keep hot replicas usefully full while avoiding replicas whose KV/memory bin
  * is already too tight for the request.
  *
- * Budgets are configurable and should be set to match the llama.cpp context
- * size (n_ctx) and hardware capabilities of the deployment.
+ * Budgets are configurable and should be set to match the vLLM context window
+ * and hardware capabilities of the deployment.
  */
 public class GreedyBinPackingStrategy implements RoutingStrategy {
 
@@ -43,16 +44,25 @@ public class GreedyBinPackingStrategy implements RoutingStrategy {
         return "mell-bin-pack";
     }
 
+    /**
+     * Softmax temperature for picking a replica from scores. Hard argmin let the
+     * single "best" replica monopolise traffic — once it accrued cacheBonus, it
+     * always won, and other replicas never got probed (the "celebrity problem"
+     * IntelligentStrategy's comment specifically warns about). Softmax with this
+     * temperature keeps the better-fit replicas favoured while still exploring.
+     */
+    private static final double TEMPERATURE = 0.25;
+
     @Override
     public ReplicaState select(List<ReplicaState> replicas, InferenceRequest request) {
         decisions.incrementAndGet();
 
-        ReplicaState best = null;
-        double bestScore = Double.POSITIVE_INFINITY;
         double requestVram = estimateVramTokens(request);
         double requestFlops = estimateFlopTokens(request);
 
-        for (ReplicaState replica : replicas) {
+        double[] scores = new double[replicas.size()];
+        for (int i = 0; i < replicas.size(); i++) {
+            ReplicaState replica = replicas.get(i);
             double usedVram = estimateUsedVram(replica);
             double usedFlops = estimateUsedFlops(replica);
             double remainingVram = vramTokenBudget - usedVram;
@@ -67,21 +77,38 @@ public class GreedyBinPackingStrategy implements RoutingStrategy {
             double cacheBonus = Math.min(0.25, replica.getAvgCachedTokens() / Math.max(1.0, request.promptTokens()));
             double queuePenalty = (replica.getQueueDepth() + replica.getActiveRequests().get()) * 0.08;
 
-            double score = overloadPenalty + vramWaste + flopWaste + queuePenalty - cacheBonus;
-            if (score < bestScore) {
-                bestScore = score;
-                best = replica;
+            scores[i] = overloadPenalty + vramWaste + flopWaste + queuePenalty - cacheBonus;
+        }
+
+        // Softmax-weighted random selection: better-fit replicas get more traffic
+        // but every replica retains a non-zero chance of being picked.
+        double minScore = Double.POSITIVE_INFINITY;
+        for (double s : scores) minScore = Math.min(minScore, s);
+
+        double[] weights = new double[scores.length];
+        double totalWeight = 0;
+        for (int i = 0; i < scores.length; i++) {
+            weights[i] = Math.exp(-(scores[i] - minScore) / TEMPERATURE);
+            totalWeight += weights[i];
+        }
+
+        double rand = ThreadLocalRandom.current().nextDouble() * totalWeight;
+        double cum = 0;
+        ReplicaState chosen = replicas.get(replicas.size() - 1);
+        double chosenScore = scores[scores.length - 1];
+        for (int i = 0; i < replicas.size(); i++) {
+            cum += weights[i];
+            if (rand < cum) {
+                chosen = replicas.get(i);
+                chosenScore = scores[i];
+                break;
             }
         }
 
-        if (best == null) {
-            best = replicas.get(0);
-        }
-
         packed.incrementAndGet();
-        double efficiency = 1.0 - Math.min(1.0, bestScore);
+        double efficiency = 1.0 - Math.min(1.0, chosenScore);
         packingEfficiency.add(Math.max(0.0, efficiency));
-        return best;
+        return chosen;
     }
 
     private static double estimateVramTokens(InferenceRequest request) {

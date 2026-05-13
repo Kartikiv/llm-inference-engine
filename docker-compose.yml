@@ -1,121 +1,111 @@
-x-llama-common: &llama-common
-  build:
-    context: .
-    dockerfile: Dockerfile.llama-server
+x-vllm-common: &vllm-common
+  image: vllm/vllm-openai-cpu:latest
   command:
-    - -m
-    - /models/model.gguf
+    - --model
+    - ${VLLM_MODEL_ID:-Qwen/Qwen2.5-0.5B-Instruct}
+    - --served-model-name
+    - ${VLLM_MODEL_NAME:-local-qwen-small}
     - --host
     - "0.0.0.0"
     - --port
-    - "8080"
-    - --parallel
-    - "2"
-    - --cont-batching
-    - -c
-    - "8192"
-    - --cache-type-k
-    - q8_0
-    - -n
-    - "-1"
-    - --threads
-    - "2"
-  volumes:
-    - ${MODEL_PATH:-./models/model.gguf}:/models/model.gguf:ro
+    - "8000"
+    - --max-model-len
+    - "${VLLM_MAX_MODEL_LEN:-2048}"
+    - --max-num-seqs
+    - "${VLLM_MAX_NUM_SEQS:-4}"
+    - --enable-prefix-caching
+    - --generation-config
+    - vllm
+  environment:
+    VLLM_CPU_KVCACHE_SPACE: ${VLLM_CPU_KVCACHE_SPACE:-1}
+    VLLM_CPU_NUM_OF_RESERVED_CPU: ${VLLM_CPU_NUM_OF_RESERVED_CPU:-1}
+    VLLM_SERVER_DEV_MODE: "1"
   healthcheck:
-    test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health >/dev/null 2>&1 || exit 1"]
+    test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2).read()\""]
     interval: 10s
     timeout: 5s
-    retries: 12
+    retries: 30
+  restart: unless-stopped
+
+x-replica-env: &replica-env
+  MAX_CONCURRENT: "8"
+  MAX_QUEUE_SIZE: "500"
+  KAFKA_ENABLED: "false"
+  VLLM_MODEL_NAME: ${VLLM_MODEL_NAME:-local-qwen-small}
+  VLLM_KV_TRANSFER_ENABLED: ${VLLM_KV_TRANSFER_ENABLED:-false}
+  VLLM_KV_TRANSFER_BACKEND: ${VLLM_KV_TRANSFER_BACKEND:-none}
+  VLLM_KV_TRANSFER_ROLE: ${VLLM_KV_TRANSFER_ROLE:-none}
+  ROUTER_URL: http://llm-router:8080
+
+x-replica-common: &replica-common
+  build:
+    context: .
+    dockerfile: Dockerfile.replica
   restart: unless-stopped
 
 services:
-  llama-0:
-    <<: *llama-common
+  vllm-0:
+    <<: *vllm-common
 
-  llama-1:
-    <<: *llama-common
+  vllm-1:
+    <<: *vllm-common
 
-  llama-2:
-    <<: *llama-common
+  vllm-2:
+    <<: *vllm-common
 
   replica-0:
-    build:
-      context: .
-      dockerfile: Dockerfile.replica
+    <<: *replica-common
     environment:
+      <<: *replica-env
       REPLICA_ID: replica-0
       REPLICA_PORT: "8081"
-      MAX_CONCURRENT: "8"
-      MAX_QUEUE_SIZE: "500"
-      KAFKA_ENABLED: "false"
-      KV_EVICTION_POLICY: ${KV_EVICTION_POLICY:-knapsack}
-      LLAMA_NUM_SLOTS: "2"
-      LLAMA_URL: http://llama-0:8080
-      ROUTER_URL: http://llm-router:8080
+      VLLM_URL: http://vllm-0:8000
     ports:
       - "8081:8081"
     depends_on:
-      llama-0:
+      vllm-0:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8081/health || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10
-    restart: unless-stopped
 
   replica-1:
-    build:
-      context: .
-      dockerfile: Dockerfile.replica
+    <<: *replica-common
     environment:
+      <<: *replica-env
       REPLICA_ID: replica-1
       REPLICA_PORT: "8082"
-      MAX_CONCURRENT: "8"
-      MAX_QUEUE_SIZE: "500"
-      KAFKA_ENABLED: "false"
-      KV_EVICTION_POLICY: ${KV_EVICTION_POLICY:-knapsack}
-      LLAMA_NUM_SLOTS: "2"
-      LLAMA_URL: http://llama-1:8080
-      ROUTER_URL: http://llm-router:8080
+      VLLM_URL: http://vllm-1:8000
     ports:
       - "8082:8082"
     depends_on:
-      llama-1:
+      vllm-1:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8082/health || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10
-    restart: unless-stopped
 
   replica-2:
-    build:
-      context: .
-      dockerfile: Dockerfile.replica
+    <<: *replica-common
     environment:
+      <<: *replica-env
       REPLICA_ID: replica-2
       REPLICA_PORT: "8083"
-      MAX_CONCURRENT: "8"
-      MAX_QUEUE_SIZE: "500"
-      KAFKA_ENABLED: "false"
-      KV_EVICTION_POLICY: ${KV_EVICTION_POLICY:-knapsack}
-      LLAMA_NUM_SLOTS: "2"
-      LLAMA_URL: http://llama-2:8080
-      ROUTER_URL: http://llm-router:8080
+      VLLM_URL: http://vllm-2:8000
     ports:
       - "8083:8083"
     depends_on:
-      llama-2:
+      vllm-2:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8083/health || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 10
-    restart: unless-stopped
 
   llm-router:
     build:

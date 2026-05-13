@@ -38,9 +38,11 @@ replica:
   kafka-partition: ${KAFKA_PARTITION:0}  # partition this replica owns
   max-queue-size: ${MAX_QUEUE_SIZE:500}
   max-concurrent-requests: ${MAX_CONCURRENT:10}
-  llama-url: ${LLAMA_URL:http://localhost:8080}   # llama.cpp server endpoint
-  llama-num-slots: ${LLAMA_NUM_SLOTS:4}           # must match --parallel flag
-  kv-eviction-policy: ${KV_EVICTION_POLICY:weighted} # weighted | knapsack
+  # llama.cpp-server backend. The slot scheduler picks an id_slot per request
+  # so llama.cpp can reuse cached KV across same-prefix prompts.
+  llama-url: ${LLAMA_URL:http://localhost:8080}
+  llama-num-slots: ${LLAMA_NUM_SLOTS:4}
+  kv-eviction-policy: ${KV_EVICTION_POLICY:weighted}
 
 management:
   endpoints:

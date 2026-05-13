@@ -46,7 +46,7 @@ public class ReplicaSimController {
         ResponseBodyEmitter emitter = new ResponseBodyEmitter(120_000L);
         Thread.ofVirtual().start(() -> {
             try {
-                service.streamWithLlama(request, emitter);
+                service.stream(request, emitter);
             } catch (Exception e) {
                 log.error("Streaming error {}: {}", request.requestId(), e.getMessage());
                 try { emitter.send("data: {\"error\":\"" + e.getMessage() + "\"}\n\n"); } catch (Exception ignored) {}
@@ -58,6 +58,9 @@ public class ReplicaSimController {
 
     @GetMapping("/stats")
     public ResponseEntity<ReplicaStats> stats() {
+        if (!service.isVllmReady()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
+        }
         return ResponseEntity.ok(service.getStats());
     }
 
@@ -67,12 +70,16 @@ public class ReplicaSimController {
         service.clearCache(policy);
         return ResponseEntity.ok(Map.of(
                 "status", "cleared",
-                "policy", policy == null || policy.isBlank() ? "unchanged" : policy
+                "policy", "vllm-prefix-cache"
         ));
     }
 
     @GetMapping("/health")
     public ResponseEntity<Map<String, String>> health() {
+        if (!service.isVllmReady()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("status", "WAITING_FOR_VLLM"));
+        }
         return ResponseEntity.ok(Map.of("status", "UP"));
     }
 }

@@ -2,12 +2,12 @@
 
 Adaptive routing and experiment tooling for multi-replica LLM serving.
 
-This repository combines a Java router, replica workers backed by `llama.cpp`, a React operations UI, and an experiment harness for comparing routing and KV-eviction strategies under repeatable workloads.
+This repository combines a Java router, replica workers backed by vLLM, a React operations UI, and an experiment harness for comparing routing, prefix-cache reuse, and MELL-style migration decisions under repeatable workloads.
 
 ## What is in the repo
 
 - `router/`: Spring Boot router with strategy selection, admission control, hedging, metrics, and experiment APIs
-- `replica-sim/`: Spring Boot replica worker that fronts a colocated `llama.cpp` server and manages KV-slot assignment and eviction
+- `replica-sim/`: Spring Boot replica worker that fronts a colocated vLLM OpenAI-compatible server
 - `frontend/`: React UI for chat, replica inspection, admin controls, and experiments
 - `load-tester/`: CLI load generator and batch experiment runner
 - `k8s/`: Kubernetes manifests for router, replicas, Kafka, frontend, and metrics server
@@ -17,8 +17,10 @@ This repository combines a Java router, replica workers backed by `llama.cpp`, a
 ## Core capabilities
 
 - multiple routing strategies, including cache-affinity, least-queue, intelligent, `mell`, and `mell-bin-pack`
-- KV-slot scheduling with weighted and knapsack-style eviction policies
+- vLLM OpenAI-compatible completions, `/metrics` polling, and prefix-cache reset
+- MELL migration accounting gated on real vLLM KV-transfer capability metadata
 - repeatable experiment runs with CSV export and UI visualizations
+- publication-style experiment figures with per-chart PNG/PDF export
 - replica self-registration, health polling, and admin drain/enable actions
 - Prometheus metrics and Grafana dashboards
 
@@ -28,8 +30,8 @@ This repository combines a Java router, replica workers backed by `llama.cpp`, a
 
 1. the frontend or a client sends a request to `llm-router`
 2. the router picks a replica using the selected routing strategy
-3. the replica assigns the request to a `llama.cpp` slot
-4. `llama.cpp` serves the request and reports timing and cache reuse
+3. the replica adapter forwards the request to its colocated vLLM server
+4. vLLM serves the request using prefix caching and reports queue/KV metrics
 5. the router and UI surface latency, cache, fairness, and allocation metrics
 
 ### Runtime modes
@@ -42,7 +44,7 @@ This repository combines a Java router, replica workers backed by `llama.cpp`, a
 ### Prerequisites
 
 - Docker with Compose support
-- a GGUF model file
+- Docker with enough disk to pull the vLLM CPU image and small Hugging Face model
 
 ### Run locally
 
@@ -52,7 +54,7 @@ This repository combines a Java router, replica workers backed by `llama.cpp`, a
    cp .env.example .env
    ```
 
-2. Put a GGUF model at `MODEL_PATH` from `.env`. The default is `./models/model.gguf`.
+2. The default model is `Qwen/Qwen2.5-0.5B-Instruct`. Override `VLLM_MODEL_ID` in `.env` if needed.
 
 3. Start the stack:
 
@@ -70,6 +72,12 @@ This repository combines a Java router, replica workers backed by `llama.cpp`, a
    ```bash
    docker compose --profile observability up --build
    ```
+
+### vLLM model settings
+
+The default stack starts one `vllm/vllm-openai-cpu` process per replica with `VLLM_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct`.
+
+Set `VLLM_KV_TRANSFER_ENABLED=true` only when the vLLM endpoint is a real KV-transfer-capable deployment, such as a disaggregated prefill setup with a supported connector. Plain vLLM prefix caching is not cross-replica KV migration.
 
 ## Experiments
 
@@ -133,4 +141,4 @@ Do not edit the example files in place with real credentials. Copy them locally 
 
 ## Current scope
 
-This project is strongest as an experimentation and systems-evaluation repo for routing and cache-management policies around `llama.cpp`-backed replicas. Some policies are heuristic by design, especially where upstream inference servers do not expose exact internals such as cross-replica KV transfer.
+This project is now vLLM-only. It is strongest as an experimentation and systems-evaluation repo for routing, prefix-cache-aware placement, and MELL-style migration decisions around inference replicas. MELL migrations are only counted when a replica advertises `kvTransferEnabled=true`, which should only be enabled for a real vLLM KV-transfer-capable deployment.

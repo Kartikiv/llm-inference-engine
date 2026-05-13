@@ -92,12 +92,14 @@ public class ReplicaSimService {
     private ExecutorService workerPool;
 
     /**
-     * Minimum tokens_cached to count as a real cache hit.
-     * The Qwen system-prompt prefix is ~20 tokens and is always present after the
-     * first request to a slot. Requiring >30 ensures we only count requests where
-     * actual user-prompt content was reused — not just the boilerplate header.
+     * Minimum reused tokens (from llama.cpp's timings.cache_n) to count as a
+     * real cache hit. Lowered from 30 to 5 because the replica now serves raw
+     * user prompts without a ChatML system-prompt header — short prompts can
+     * have meaningful 5-15 token reuse that the 30 threshold incorrectly
+     * classified as "miss" even though llama.cpp skipped that many tokens'
+     * worth of prefill.
      */
-    private static final int CACHE_HIT_THRESHOLD = 30;
+    private static final int CACHE_HIT_THRESHOLD = 5;
 
     private final AtomicLong runningRequests = new AtomicLong(0);
     private final AtomicLong totalProcessed  = new AtomicLong(0);
@@ -113,6 +115,11 @@ public class ReplicaSimService {
     /** Real KV cache fill from llama.cpp /slots endpoint, or -1 if unavailable. */
     private volatile double realKvCachePercent = -1.0;
 
+    /** Node-level CPU utilisation read from /proc/stat (0.0–1.0). */
+    private volatile double cpuUsagePercent = 0.0;
+    private volatile long lastProcStatBusy = -1;
+    private volatile long lastProcStatTotal = -1;
+
     // ── lifecycle ────────────────────────────────────────────────────────────
 
     @PostConstruct
@@ -121,7 +128,10 @@ public class ReplicaSimService {
             throw new IllegalStateException("replica.llama-url must be set (LLAMA_URL env var)");
         }
 
+        // Force HTTP/1.1: llama.cpp-server (and many embedded servers) reject
+        // the default h2c upgrade and can lose the request body in the handshake.
         httpClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(10))
                 .executor(Executors.newVirtualThreadPerTaskExecutor())
                 .build();
@@ -152,6 +162,16 @@ public class ReplicaSimService {
         workerPool.shutdownNow();
     }
 
+    /**
+     * Backend-readiness check used by /health. Returns true once the slot
+     * scheduler is initialised and a /slots poll has succeeded at least once
+     * (indicating llama.cpp-server is alive on the configured port). Kept as
+     * isVllmReady() for backwards compatibility with the controller.
+     */
+    public boolean isVllmReady() {
+        return slotScheduler != null && realKvCachePercent >= 0;
+    }
+
     // ── public API ───────────────────────────────────────────────────────────
 
     /** Non-streaming path — blocks until llama.cpp finishes. */
@@ -162,6 +182,11 @@ public class ReplicaSimService {
             throw new IllegalStateException("Queue full — try again later");
         }
         return future.get(120, TimeUnit.SECONDS);
+    }
+
+    /** Controller-facing streaming entry point — delegates to streamWithLlama. */
+    public void stream(InferenceRequest req, ResponseBodyEmitter emitter) throws Exception {
+        streamWithLlama(req, emitter);
     }
 
     /** Streaming path — emits SSE tokens directly to the ResponseBodyEmitter. */
@@ -204,9 +229,15 @@ public class ReplicaSimService {
                 Thread.currentThread().interrupt();
                 break;
             } catch (Exception e) {
-                // Endpoint unavailable — keep using fallback
+                // Endpoint unavailable — keep using fallback. Log so we don't
+                // silently swallow the issue across the whole poll loop.
                 realKvCachePercent = -1.0;
+                log.warn("llama.cpp /slots poll failed ({}): {}",
+                        e.getClass().getSimpleName(), e.getMessage());
             }
+            // Refresh node-level CPU each tick — fed into ReplicaStats so the
+            // router's IntelligentStrategy can factor real CPU load into routing.
+            pollNodeCpuFromProcStat();
             try {
                 Thread.sleep(500);
             } catch (InterruptedException e) {
@@ -216,6 +247,44 @@ public class ReplicaSimService {
         }
     }
 
+    /**
+     * Reads /proc/stat to compute node-wide CPU utilisation. Inside a k8s pod
+     * /proc isn't namespaced, so this returns host-level CPU. Good enough since
+     * vLLM/llama.cpp dominates the pod's CPU on a node when busy.
+     */
+    private void pollNodeCpuFromProcStat() {
+        try {
+            java.util.List<String> lines = java.nio.file.Files.readAllLines(
+                    java.nio.file.Paths.get("/proc/stat"));
+            for (String line : lines) {
+                if (!line.startsWith("cpu ")) continue;
+                String[] p = line.trim().split("\\s+");
+                if (p.length < 5) return;
+                long user    = Long.parseLong(p[1]);
+                long nice    = Long.parseLong(p[2]);
+                long system  = Long.parseLong(p[3]);
+                long idle    = Long.parseLong(p[4]);
+                long iowait  = p.length > 5 ? Long.parseLong(p[5]) : 0;
+                long irq     = p.length > 6 ? Long.parseLong(p[6]) : 0;
+                long softirq = p.length > 7 ? Long.parseLong(p[7]) : 0;
+                long steal   = p.length > 8 ? Long.parseLong(p[8]) : 0;
+                long busy  = user + nice + system + irq + softirq + steal;
+                long total = busy + idle + iowait;
+                if (lastProcStatTotal > 0) {
+                    long dBusy  = busy  - lastProcStatBusy;
+                    long dTotal = total - lastProcStatTotal;
+                    if (dTotal > 0) {
+                        cpuUsagePercent = Math.min(1.0, Math.max(0.0,
+                                (double) dBusy / dTotal));
+                    }
+                }
+                lastProcStatBusy = busy;
+                lastProcStatTotal = total;
+                return;
+            }
+        } catch (Exception ignored) { /* /proc/stat unreadable */ }
+    }
+
     public ReplicaStats getStats() {
         // Synthetic proxy for compute memory pressure (not real GPU memory).
         // Derived from slot utilization and running request count.
@@ -223,6 +292,9 @@ public class ReplicaSimService {
                 0.25 + slotScheduler.utilization() * 0.5 + runningRequests.get() * 0.02);
         // Use real KV cache fill from /slots if available; fall back to slot utilization.
         double kvCache = realKvCachePercent >= 0 ? realKvCachePercent : slotScheduler.utilization();
+        // Approximate prefix-cache hit rate: cacheHits / (hits + misses).
+        long ch = cacheHits.sum(), cm = cacheMisses.sum();
+        double prefixHitRate = (ch + cm) > 0 ? (double) ch / (ch + cm) : 0.0;
         return new ReplicaStats(
                 replicaId,
                 requestQueue.size(),
@@ -232,14 +304,26 @@ public class ReplicaSimService {
                 ewmDecodeMs,
                 memPressure,
                 totalProcessed.get(),
-                cacheHits.sum(),
-                cacheMisses.sum(),
+                ch,
+                cm,
                 ewmCachedTokens,
                 slotScheduler.utilization(),
                 slotScheduler.evictions(),
                 slotScheduler.averageImportance(),
                 ewmTimeToFirstTokenMs,
-                slotScheduler.evictionPolicyName()
+                slotScheduler.evictionPolicyName(),
+                "llama-cpp",          // backend
+                // Advertise KV-transfer support: when MELL migrates a request
+                // to this target, the local KVSlotScheduler probes its 4 slots
+                // for the longest matching cached prefix and routes there →
+                // the "transfer" is real local KV reuse on the target. Not a
+                // cross-replica tensor copy (which llama.cpp doesn't support),
+                // but the routing-level decision still saves prefill cost.
+                true,                 // kvTransferEnabled
+                "llama-cpp-slots",    // kvTransferBackend — slot-based local reuse
+                "target",             // kvTransferRole — every replica can be a migration target
+                prefixHitRate,        // prefixCacheHitRate — real, derived from slot reuse
+                cpuUsagePercent       // /proc/stat-derived CPU
         );
     }
 
@@ -314,10 +398,15 @@ public class ReplicaSimService {
                                                      double queueWaitMs) {
         String text         = node.path("content").asText("");
         int    outputTokens = node.path("tokens_predicted").asInt(0);
-        int    cachedTokens = node.path("tokens_cached").asInt(0);
+        // llama.cpp returns two cache fields; we want PER-REQUEST reuse, not slot total:
+        //   tokens_cached     = total tokens currently in slot KV (always >= prompt size
+        //                       after first use of slot — misleading for hit accounting)
+        //   timings.cache_n   = tokens that came from cache during THIS request's prefill
+        //                       (the actual reuse benefit we want to credit and graph)
+        JsonNode timings    = node.path("timings");
+        int    cachedTokens = timings.path("cache_n").asInt(0);
         boolean cacheHit    = cachedTokens > CACHE_HIT_THRESHOLD;
 
-        JsonNode timings    = node.path("timings");
         double prefillMs    = timings.path("prompt_ms").asDouble(0);
         double decodeMs     = timings.path("predicted_ms").asDouble(0);
         double totalMs      = (System.nanoTime() - startNs) / 1_000_000.0;
@@ -380,11 +469,13 @@ public class ReplicaSimService {
                                 Map.of("token", token, "done", false)) + "\n\n");
                     }
                 } else {
-                    // Final chunk — contains timing and cache stats
-                    int    cachedTokens = chunk.path("tokens_cached").asInt(0);
+                    // Final chunk — contains timing and cache stats.
+                    // Use timings.cache_n (per-request reuse) not tokens_cached (slot total).
+                    JsonNode timings    = chunk.path("timings");
+                    int    cachedTokens = timings.path("cache_n").asInt(0);
                     boolean cacheHit    = cachedTokens > CACHE_HIT_THRESHOLD;
-                    double prefillMs    = chunk.path("timings").path("prompt_ms").asDouble(0);
-                    double decodeMs     = chunk.path("timings").path("predicted_ms").asDouble(0);
+                    double prefillMs    = timings.path("prompt_ms").asDouble(0);
+                    double decodeMs     = timings.path("predicted_ms").asDouble(0);
                     double totalMs      = (System.nanoTime() - startNs) / 1_000_000.0;
                     double ttftMs       = firstTokenNs > 0
                             ? (firstTokenNs - startNs) / 1_000_000.0

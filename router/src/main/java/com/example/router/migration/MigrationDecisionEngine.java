@@ -8,11 +8,10 @@ import java.util.List;
 /**
  * MELL-inspired rerouting decision engine.
  *
- * NOTE: This is transparent rerouting with re-prefill, not KV tensor
- * migration. llama.cpp has no cross-server KV transfer API, so "migration"
- * means the target replica re-prefills the full prompt from scratch,
- * potentially with partial KV savings if its own slot cache already holds
- * a matching prefix.
+ * NOTE: MELL migration is only considered executable when the target replica
+ * advertises backend KV-transfer support (for example a vLLM disaggregated
+ * prefill deployment). Plain vLLM prefix caching is local to a serving process,
+ * so it is not counted as executed cross-replica migration.
  *
  * When the primary replica's KV slots are under high pressure
  * (slotUtilization > KV_HIGH_THRESHOLD), evaluates whether re-routing to a
@@ -63,7 +62,7 @@ public class MigrationDecisionEngine {
             boolean shouldMigrate,
             ReplicaState target,
             double stayCostMs,
-            double rerouteCostMs
+            double migrationCostMs
     ) {}
 
     /**
@@ -93,8 +92,9 @@ public class MigrationDecisionEngine {
             if (candidate.getId().equals(primary.getId())) continue;
             if (!candidate.isHealthy()) continue;
             if (candidate.getSlotUtilization() >= KV_LOW_THRESHOLD) continue;
+            if (!candidate.isKvTransferEnabled()) continue;
 
-            double cost = estimateReprefillMs(candidate, request);
+            double cost = estimateKvTransferMs(candidate, request);
             if (cost < bestMigrationCost) {
                 bestMigrationCost = cost;
                 bestTarget = candidate;
@@ -128,26 +128,22 @@ public class MigrationDecisionEngine {
     }
 
     /**
-     * Estimates the re-prefill cost of running this request on a target replica.
+     * Estimates the cost of moving prefilled KV into a transfer-capable target.
      *
-     * Model: promptTokens × prefillMsPerToken × (1 - cacheHitFraction)
+     * Model: promptTokens × prefillMsPerToken × transferRatio
      *
-     * prefillMsPerToken is derived from the target's observed EWM prefill
-     * latency divided by baselinePromptTokens.
-     *
-     * cacheHitFraction reflects how many of those tokens the target might
-     * already have in its KV slot cache (from avgCachedTokens), capped at
-     * 0.9 to stay conservative.
+     * The transfer ratio is conservative: the router should only migrate when
+     * waiting on the primary is materially worse than moving KV through the
+     * backend connector. Real transfer is performed by the serving backend, not
+     * by this Java process.
      */
-    double estimateReprefillMs(ReplicaState target, InferenceRequest request) {
+    double estimateKvTransferMs(ReplicaState target, InferenceRequest request) {
         int promptTokens = Math.max(request.promptTokens(), 1);
 
         double prefillMsPerToken = target.getEwmPrefillMs()
                 / Math.max(1.0, baselinePromptTokens);
 
-        double cacheHitFrac = Math.min(0.9,
-                target.getAvgCachedTokens() / (double) promptTokens);
-
-        return prefillMsPerToken * promptTokens * (1.0 - cacheHitFrac);
+        double transferRatio = 0.35;
+        return prefillMsPerToken * promptTokens * transferRatio;
     }
 }

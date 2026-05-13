@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import PaperMetrics from './PaperMetrics.jsx'
 
 const STRATEGIES = [
   'round-robin', 'random', 'power-of-two', 'least-queue',
@@ -14,7 +15,7 @@ const EXPERIMENTS = [
   ['E7_heterogeneous', 'Heterogeneous'],
   ['E8_fairness', 'Fairness'],
 ]
-const POLICIES = ['knapsack', 'weighted', 'lru']
+const POLICIES = ['vllm-prefix-cache']
 
 const fmtMs = v => v >= 1000 ? (v / 1000).toFixed(2) + 's' : Math.round(v) + 'ms'
 const fmtPct = v => (v || 0).toFixed(1) + '%'
@@ -535,7 +536,7 @@ function ResearchCharts({ job }) {
 export default function Experiments() {
   const [experiment, setExperiment] = useState('E2_cache_reuse')
   const [selected, setSelected] = useState(['round-robin','least-queue','intelligent','cache-affinity','mell','mell-bin-pack'])
-  const [policies, setPolicies] = useState(['knapsack'])
+  const [policies, setPolicies] = useState(['vllm-prefix-cache'])
   const [runs, setRuns] = useState(3)
   const [requests, setRequests] = useState(50)
   const [concurrency, setConcurrency] = useState(8)
@@ -622,9 +623,9 @@ export default function Experiments() {
         </div>
       )}
 
+      <PaperMetrics job={job} />
       {summaries.length > 0 && <SummaryTable summaries={summaries} />}
-      {summaries.length > 0 && <ResearchCharts job={job} />}
-      {summaries.length > 0 && <ReplicaBars summaries={summaries} />}
+      <ResearchCharts job={job} />
 
       {history.length > 0 && (
         <div className="tools-card">
