@@ -76,8 +76,8 @@ public class MELLStrategy implements RoutingStrategy {
             if (executed) {
                 migrationsExecuted.incrementAndGet();
                 estimatedSavedMs.add(saved);
-                log.info("MELL KV migration executed via {} target={} savedEst={:.0f}ms",
-                        decision.target().getKvTransferBackend(), decision.target().getId(), saved);
+                log.info("MELL KV migration executed via {} target={} savedEst={}ms",
+                        decision.target().getKvTransferBackend(), decision.target().getId(), Math.round(saved));
             } else {
                 log.debug("MELL migration candidate not executed target={} stayCost={:.0f}ms migrationCost={:.0f}ms",
                         decision.target().getId(), decision.stayCostMs(), decision.migrationCostMs());

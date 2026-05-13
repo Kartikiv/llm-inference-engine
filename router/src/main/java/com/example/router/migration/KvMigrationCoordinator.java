@@ -50,7 +50,6 @@ public class KvMigrationCoordinator {
             return false;
         }
 
-        attempted.incrementAndGet();
         long startNs = System.nanoTime();
         String migrationId = request.requestId() + "-" + reason + "-" + UUID.randomUUID();
         try {
@@ -63,6 +62,7 @@ public class KvMigrationCoordinator {
                 skipped.incrementAndGet();
                 return false;
             }
+            attempted.incrementAndGet();
             copyMigrationFile(source, target, filename);
 
             JsonNode imported = post(target.getBaseUrl() + "/kv/import", Map.of(
@@ -81,7 +81,11 @@ public class KvMigrationCoordinator {
             failed.incrementAndGet();
             return false;
         } catch (Exception e) {
-            failed.incrementAndGet();
+            if (isNoExportableSlot(e)) {
+                skipped.incrementAndGet();
+            } else {
+                failed.incrementAndGet();
+            }
             log.warn("KV migration {} {} -> {} failed: {}",
                     reason, source.getId(), target.getId(), e.getMessage());
             return false;
@@ -110,6 +114,13 @@ public class KvMigrationCoordinator {
             throw new RuntimeException("HTTP " + response.statusCode() + " from " + url + ": " + response.body());
         }
         return mapper.readTree(response.body());
+    }
+
+    private static boolean isNoExportableSlot(Exception e) {
+        String message = e.getMessage();
+        return message != null
+                && message.contains("/kv/export")
+                && message.contains("HTTP 409");
     }
 
     private void copyMigrationFile(ReplicaState source, ReplicaState target, String filename) throws Exception {
