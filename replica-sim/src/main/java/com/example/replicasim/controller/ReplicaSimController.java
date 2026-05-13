@@ -64,13 +64,62 @@ public class ReplicaSimController {
         return ResponseEntity.ok(service.getStats());
     }
 
+    @GetMapping("/kv/slots")
+    public ResponseEntity<?> kvSlots() {
+        return ResponseEntity.ok(service.slotViews());
+    }
+
+    @PostMapping("/kv/export")
+    public ResponseEntity<?> exportKv(@RequestBody ReplicaSimService.KvExportRequest request) {
+        try {
+            return ResponseEntity.ok(service.exportKv(request));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
+        } catch (Exception e) {
+            log.warn("KV export failed: {}", e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    @PostMapping("/kv/import")
+    public ResponseEntity<?> importKv(@RequestBody ReplicaSimService.KvImportRequest request) {
+        try {
+            return ResponseEntity.ok(service.importKv(request));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
+        } catch (Exception e) {
+            log.warn("KV import failed: {}", e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", e.getMessage()));
+        }
+    }
+
+    @GetMapping(value = "/kv/files/{filename}", produces = MediaType.APPLICATION_OCTET_STREAM_VALUE)
+    public ResponseEntity<byte[]> downloadKvFile(@PathVariable String filename) {
+        try {
+            return ResponseEntity.ok(service.readMigrationFile(filename));
+        } catch (Exception e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
+        }
+    }
+
+    @PostMapping(value = "/kv/files/{filename}", consumes = MediaType.APPLICATION_OCTET_STREAM_VALUE)
+    public ResponseEntity<Map<String, Object>> uploadKvFile(@PathVariable String filename,
+                                                            @RequestBody byte[] bytes) {
+        try {
+            service.writeMigrationFile(filename, bytes);
+            return ResponseEntity.ok(Map.of("filename", filename, "bytes", bytes.length));
+        } catch (Exception e) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of("error", e.getMessage()));
+        }
+    }
+
     @PostMapping("/reset/cache")
     public ResponseEntity<Map<String, String>> resetCache(
             @RequestParam(required = false) String policy) {
         service.clearCache(policy);
         return ResponseEntity.ok(Map.of(
                 "status", "cleared",
-                "policy", "vllm-prefix-cache"
+                "policy", policy != null && !policy.isBlank() ? policy : "llama-slot-cache"
         ));
     }
 
@@ -78,7 +127,7 @@ public class ReplicaSimController {
     public ResponseEntity<Map<String, String>> health() {
         if (!service.isVllmReady()) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body(Map.of("status", "WAITING_FOR_VLLM"));
+                    .body(Map.of("status", "WAITING_FOR_LLAMA"));
         }
         return ResponseEntity.ok(Map.of("status", "UP"));
     }

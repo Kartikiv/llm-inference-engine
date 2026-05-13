@@ -28,17 +28,17 @@ public class ReplicaState {
     private volatile long   cacheMisses     = 0;
     private volatile long   totalProcessed  = 0;
     private volatile double avgCachedTokens = 0.0;  // EWM cached prompt tokens per request
-    private volatile double slotUtilization = 0.0;  // compatibility field: vLLM KV usage
+    private volatile double slotUtilization = 0.0;
     private volatile long   kvEvictions     = 0;
     private volatile double avgSlotImportance = 0.0;
     private volatile double ewmTimeToFirstTokenMs = 0.0;
-    private volatile String kvEvictionPolicy = "vllm-prefix-cache";
-    private volatile String backend = "vllm";
+    private volatile String kvEvictionPolicy = "weighted";
+    private volatile String backend = "llama-cpp";
     private volatile boolean kvTransferEnabled = false;
     private volatile String kvTransferBackend = "none";
     private volatile String kvTransferRole = "none";
-    private volatile double prefixCacheHitRate = 0.0;  // vLLM prefix cache hit rate gauge (0.0–1.0)
-    private volatile double cpuUsagePercent = 0.0;    // vLLM process CPU utilization (0.0–1.0)
+    private volatile double prefixCacheHitRate = 0.0;
+    private volatile double cpuUsagePercent = 0.0;
 
     // Written by routing engine / proxy client (lock-free)
     private final AtomicLong activeRequests = new AtomicLong(0);
@@ -126,8 +126,8 @@ public class ReplicaState {
         this.kvEvictions      = kvEvictions;
         this.avgSlotImportance = avgSlotImportance;
         this.ewmTimeToFirstTokenMs = ewmTimeToFirstTokenMs;
-        this.kvEvictionPolicy = kvEvictionPolicy != null ? kvEvictionPolicy : "vllm-prefix-cache";
-        this.backend = backend != null && !backend.isBlank() ? backend : "vllm";
+        this.kvEvictionPolicy = kvEvictionPolicy != null ? kvEvictionPolicy : "weighted";
+        this.backend = backend != null && !backend.isBlank() ? backend : "llama-cpp";
         this.kvTransferEnabled = kvTransferEnabled;
         this.kvTransferBackend = kvTransferBackend != null && !kvTransferBackend.isBlank()
                 ? kvTransferBackend : "none";

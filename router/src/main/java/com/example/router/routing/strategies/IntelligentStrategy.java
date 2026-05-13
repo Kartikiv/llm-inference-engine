@@ -141,7 +141,7 @@ public class IntelligentStrategy implements RoutingStrategy {
         prefillMs = Math.min(prefillMs, maxPrefillContribution);
 
         // Reward replicas that have been serving warm prompts recently:
-        // avgCachedTokens is the EWM of vLLM cached prompt tokens.
+        // avgCachedTokens is the EWM of llama.cpp cached prompt tokens.
         double cacheTokenBonus = w.wCacheTokens() * r.getAvgCachedTokens();
 
         return w.wQueue() * effectiveQueue

@@ -8,10 +8,9 @@ import java.util.List;
 /**
  * MELL-inspired rerouting decision engine.
  *
- * NOTE: MELL migration is only considered executable when the target replica
- * advertises backend KV-transfer support (for example a vLLM disaggregated
- * prefill deployment). Plain vLLM prefix caching is local to a serving process,
- * so it is not counted as executed cross-replica migration.
+ * NOTE: MELL migration is only counted as executed after the router completes
+ * a backend KV export/import. For llama.cpp this means slot save on the source,
+ * file copy through the replica API, then slot restore on the target.
  *
  * When the primary replica's KV slots are under high pressure
  * (slotUtilization > KV_HIGH_THRESHOLD), evaluates whether re-routing to a
@@ -134,8 +133,8 @@ public class MigrationDecisionEngine {
      *
      * The transfer ratio is conservative: the router should only migrate when
      * waiting on the primary is materially worse than moving KV through the
-     * backend connector. Real transfer is performed by the serving backend, not
-     * by this Java process.
+     * backend connector. The router later records execution only if the concrete
+     * export/import succeeds.
      */
     double estimateKvTransferMs(ReplicaState target, InferenceRequest request) {
         int promptTokens = Math.max(request.promptTokens(), 1);

@@ -1,6 +1,7 @@
 package com.example.router.controller;
 
 import com.example.router.metrics.RouterMetrics;
+import com.example.router.migration.KvMigrationCoordinator;
 import com.example.router.proxy.AsyncProxyClient;
 import com.example.router.replica.ReplicaRegistry;
 import com.example.router.replica.ReplicaState;
@@ -38,15 +39,18 @@ public class AdminController {
     private final AsyncProxyClient proxyClient;
     private final MELLStrategy mellStrategy;
     private final GreedyBinPackingStrategy binPackingStrategy;
+    private final KvMigrationCoordinator migrationCoordinator;
 
     public AdminController(ReplicaRegistry registry, RouterMetrics metrics,
                            AsyncProxyClient proxyClient, MELLStrategy mellStrategy,
-                           GreedyBinPackingStrategy binPackingStrategy) {
+                           GreedyBinPackingStrategy binPackingStrategy,
+                           KvMigrationCoordinator migrationCoordinator) {
         this.registry = registry;
         this.metrics = metrics;
         this.proxyClient = proxyClient;
         this.mellStrategy = mellStrategy;
         this.binPackingStrategy = binPackingStrategy;
+        this.migrationCoordinator = migrationCoordinator;
     }
 
     // ── Register a new replica ───────────────────────────────────────────────
@@ -236,16 +240,21 @@ public class AdminController {
         double savedMs = mellStrategy.getEstimatedSavedMs();
         double rate    = evaluated > 0 ? (double) executed / evaluated : 0.0;
 
-        return ResponseEntity.ok(Map.of(
-                "migrationsEvaluated", evaluated,
-                "migrationsExecuted",  executed,
-                "estimatedSavedMs",    Math.round(savedMs),
-                "migrationRate",       String.format("%.1f%%", rate * 100),
-                "binPackDecisions",    binPackingStrategy.getDecisions(),
-                "binPackPacked",       binPackingStrategy.getPacked(),
-                "avgPackingEfficiency", String.format("%.1f%%",
-                        binPackingStrategy.getAveragePackingEfficiency() * 100)
-        ));
+        Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("migrationsEvaluated", evaluated);
+        body.put("migrationsExecuted", executed);
+        body.put("estimatedSavedMs", Math.round(savedMs));
+        body.put("migrationRate", String.format("%.1f%%", rate * 100));
+        body.put("binPackDecisions", binPackingStrategy.getDecisions());
+        body.put("binPackPacked", binPackingStrategy.getPacked());
+        body.put("avgPackingEfficiency", String.format("%.1f%%",
+                binPackingStrategy.getAveragePackingEfficiency() * 100));
+        body.put("kvMigrationAttempted", migrationCoordinator.getAttempted());
+        body.put("kvMigrationSucceeded", migrationCoordinator.getSucceeded());
+        body.put("kvMigrationFailed", migrationCoordinator.getFailed());
+        body.put("kvMigrationSkipped", migrationCoordinator.getSkipped());
+        body.put("kvMigrationTotalCostMs", Math.round(migrationCoordinator.getTotalCostMs()));
+        return ResponseEntity.ok(body);
     }
 
     /**

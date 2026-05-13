@@ -128,6 +128,77 @@ public class KVSlotScheduler {
     }
 
     /**
+     * Reserves the best non-busy slot that already contains a matching prefix.
+     * Used for save/export operations so migration never snapshots a slot that is
+     * actively generating or a slot that cannot help the target.
+     */
+    public SlotAssignment reserveBestMatchForExport(String prompt, int minEstimatedTokens) {
+        String prefix = truncate(prompt);
+        lock.lock();
+        try {
+            int bestSlot = -1;
+            int bestMatch = 0;
+            for (int i = 0; i < numSlots; i++) {
+                if (busy[i]) continue;
+                int match = commonPrefixLen(prefix, cachedPrefix[i]);
+                if (match > bestMatch) {
+                    bestMatch = match;
+                    bestSlot = i;
+                }
+            }
+            if (bestSlot < 0) {
+                return new SlotAssignment(-1, 0, false, 0.0);
+            }
+            int estimatedCached = estimateTokens(prefix.substring(0, bestMatch));
+            if (estimatedCached < minEstimatedTokens) {
+                return new SlotAssignment(-1, estimatedCached, false, 0.0);
+            }
+            busy[bestSlot] = true;
+            return new SlotAssignment(bestSlot, estimatedCached, false, importance[bestSlot]);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Reserves a free target slot for restore/import. When no empty slot exists,
+     * evicts the lowest-value free slot according to the active policy.
+     */
+    public SlotAssignment reserveForRestore(String prompt) {
+        String prefix = truncate(prompt);
+        lock.lock();
+        try {
+            int bestSlot = -1;
+            for (int i = 0; i < numSlots; i++) {
+                if (busy[i]) continue;
+                if (cachedPrefix[i].isEmpty()) {
+                    bestSlot = i;
+                    break;
+                }
+            }
+            if (bestSlot < 0) {
+                bestSlot = evictionPolicy == EvictionPolicy.LRU
+                        ? chooseLruVictim()
+                        : chooseKnapsackVictim(prefix);
+            }
+            if (bestSlot < 0) {
+                return new SlotAssignment(-1, 0, false, 0.0);
+            }
+            boolean evicted = !cachedPrefix[bestSlot].isEmpty();
+            if (evicted) {
+                evictions++;
+                reuseHits[bestSlot] = 0;
+                importance[bestSlot] *= 0.35;
+            }
+            busy[bestSlot] = true;
+            lastUsedMs[bestSlot] = System.currentTimeMillis();
+            return new SlotAssignment(bestSlot, 0, evicted, importance[bestSlot]);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
      * Must be called after every request completes (or fails).
      * Updates the cached prefix for the slot so future requests can match it.
      *
@@ -163,6 +234,46 @@ public class KVSlotScheduler {
             double sizePenalty = Math.log1p(Math.max(1.0, promptTokens)) * 0.08;
             importance[slotId] = 0.75 * importance[slotId]
                     + 0.25 * Math.max(0.0, reuseScore + hitScore - sizePenalty);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void releaseReservation(int slotId) {
+        if (slotId < 0 || slotId >= numSlots) return;
+        lock.lock();
+        try {
+            busy[slotId] = false;
+            lastUsedMs[slotId] = System.currentTimeMillis();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void markRestored(int slotId, String fullPrompt, int restoredTokens) {
+        if (slotId < 0 || slotId >= numSlots) return;
+        lock.lock();
+        try {
+            busy[slotId] = false;
+            cachedPrefix[slotId] = truncate(fullPrompt);
+            lastUsedMs[slotId] = System.currentTimeMillis();
+            reuseHits[slotId]++;
+            double reuseScore = Math.log1p(Math.max(0, restoredTokens));
+            importance[slotId] = Math.max(importance[slotId], reuseScore);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public SlotView[] snapshotSlots() {
+        lock.lock();
+        try {
+            SlotView[] views = new SlotView[numSlots];
+            for (int i = 0; i < numSlots; i++) {
+                views[i] = new SlotView(i, busy[i], estimateTokens(cachedPrefix[i]),
+                        importance[i], lastUsedMs[i], !cachedPrefix[i].isEmpty());
+            }
+            return views;
         } finally {
             lock.unlock();
         }
@@ -351,6 +462,15 @@ public class KVSlotScheduler {
             int estimatedCachedTokens,
             boolean evicted,
             double slotImportance
+    ) {}
+
+    public record SlotView(
+            int slotId,
+            boolean busy,
+            int cachedTokens,
+            double slotImportance,
+            long lastUsedMs,
+            boolean hasCache
     ) {}
 
     public enum EvictionPolicy {

@@ -21,10 +21,8 @@ import java.util.concurrent.atomic.DoubleAdder;
  * a cost-benefit check determines whether migrating the request to a less-loaded
  * replica is cheaper than waiting in queue on the primary.
  *
- * Migration is only executed when the chosen target advertises backend KV
- * transfer support, such as vLLM disaggregated prefill. Replicas without a KV
- * transfer path remain eligible for primary selection but are not counted as
- * migration targets.
+ * Migration is only counted as executed after the router's KV coordinator
+ * successfully exports a source slot and restores it into the target.
  *
  * Migration triggers when:
  *   1. primary.slotUtilization > KV_HIGH_THRESHOLD (0.80)
@@ -56,31 +54,42 @@ public class MELLStrategy implements RoutingStrategy {
 
     @Override
     public ReplicaState select(List<ReplicaState> replicas, InferenceRequest request) {
+        Selection selection = selectWithDecision(replicas, request);
+        if (selection.decision().shouldMigrate()) {
+            recordMigrationDecision(selection.decision(), true);
+            return selection.target();
+        }
+        recordMigrationDecision(selection.decision(), false);
+        return selection.primary();
+    }
+
+    public Selection selectWithDecision(List<ReplicaState> replicas, InferenceRequest request) {
         ReplicaState primary = baseStrategy.select(replicas, request);
-
         MigrationDecision decision = migrationEngine.evaluate(primary, replicas, request);
+        return new Selection(primary, decision.shouldMigrate() ? decision.target() : primary, decision);
+    }
 
+    public void recordMigrationDecision(MigrationDecision decision, boolean executed) {
         if (decision.shouldMigrate()) {
             migrationsEvaluated.incrementAndGet();
-            migrationsExecuted.incrementAndGet();
             double saved = decision.stayCostMs() - decision.migrationCostMs();
-            estimatedSavedMs.add(saved);
-            log.info("MELL migrate via {}: {} → {} (stayCost={:.0f}ms transferCost={:.0f}ms savedEst={:.0f}ms)",
-                    decision.target().getKvTransferBackend(),
-                    primary.getId(), decision.target().getId(),
-                    decision.stayCostMs(), decision.migrationCostMs(), saved);
-            return decision.target();
-        }
-
-        if (decision.stayCostMs() > 0) {
-            // Evaluated but not worth migrating (no suitable target or cost was higher)
+            if (executed) {
+                migrationsExecuted.incrementAndGet();
+                estimatedSavedMs.add(saved);
+                log.info("MELL KV migration executed via {} target={} savedEst={:.0f}ms",
+                        decision.target().getKvTransferBackend(), decision.target().getId(), saved);
+            } else {
+                log.debug("MELL migration candidate not executed target={} stayCost={:.0f}ms migrationCost={:.0f}ms",
+                        decision.target().getId(), decision.stayCostMs(), decision.migrationCostMs());
+            }
+        } else if (decision.stayCostMs() > 0) {
             migrationsEvaluated.incrementAndGet();
-            log.debug("MELL no-migrate: {} (stayCost={:.0f}ms migrationCost={:.0f}ms)",
-                    primary.getId(), decision.stayCostMs(), decision.migrationCostMs());
+            log.debug("MELL no-migrate: target={} (stayCost={:.0f}ms migrationCost={:.0f}ms)",
+                    decision.target().getId(), decision.stayCostMs(), decision.migrationCostMs());
         }
-
-        return primary;
     }
+
+    public record Selection(ReplicaState primary, ReplicaState target, MigrationDecision decision) {}
 
     public long getMigrationsEvaluated() { return migrationsEvaluated.get(); }
     public long getMigrationsExecuted()  { return migrationsExecuted.get(); }

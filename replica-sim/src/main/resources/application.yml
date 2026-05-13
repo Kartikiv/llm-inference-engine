@@ -43,6 +43,8 @@ replica:
   llama-url: ${LLAMA_URL:http://localhost:8080}
   llama-num-slots: ${LLAMA_NUM_SLOTS:4}
   kv-eviction-policy: ${KV_EVICTION_POLICY:weighted}
+  kv-migration-dir: ${KV_MIGRATION_DIR:/kv-migrations}
+  kv-migration-min-tokens: ${KV_MIGRATION_MIN_TOKENS:5}
 
 management:
   endpoints:

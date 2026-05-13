@@ -224,7 +224,7 @@ export default function Chat() {
 
     // Build the full Qwen chat-template prompt from conversation history so
     // follow-up messages like "continue" have context. The full prefix is sent
-    // vLLM prefix caching can reuse prior turns and only prefill the new suffix.
+    // llama.cpp slot caching can reuse prior turns and only prefill the new suffix.
     const history = currentMessages || messages
     const fullPrompt = '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n'
       + history

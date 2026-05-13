@@ -131,7 +131,7 @@ function ReplicaCard({ r, onDrain, onEnable }) {
         <Pill label="TTFT"         value={fmtMs(r.ewmTimeToFirstTokenMs || 0)} color="var(--indigo-l)" />
         <Pill label="Prefix hit"   value={fmtPct(r.prefixCacheHitRate || 0)} color={r.prefixCacheHitRate > 0.5 ? 'var(--green)' : undefined} />
         <Pill label="CPU"          value={fmtPct(r.cpuUsagePercent || 0)} color={r.cpuUsagePercent > 0.8 ? 'var(--red)' : r.cpuUsagePercent > 0.5 ? 'var(--yellow)' : undefined} />
-        <Pill label="Backend"      value={r.backend || 'vllm'} color="var(--dim)" />
+        <Pill label="Backend"      value={r.backend || 'llama-cpp'} color="var(--dim)" />
       </div>
 
       {/* Cache hit bar */}
@@ -442,7 +442,7 @@ function LoadTest() {
         <div style={{ display:'flex', gap:6 }}>
           <button className="btn" onClick={clearCache} disabled={running}
             style={{ fontSize:'.72rem', padding:'5px 12px', color:'var(--yellow)', borderColor:'var(--yellow)' }}
-            title="Reset vLLM prefix cache on all replicas; next run starts cold">
+            title="Reset llama.cpp slot cache on all replicas; next run starts cold">
             Clear Cache
           </button>
           <button className="btn btn-danger" onClick={run} disabled={running} style={{ minWidth:80 }}>

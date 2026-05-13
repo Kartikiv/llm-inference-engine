@@ -12,13 +12,13 @@ import java.util.concurrent.atomic.DoubleAdder;
 /**
  * Greedy bin-packing strategy for the router.
  *
- * This does not batch inside vLLM. Instead, it chooses the replica whose
+ * This does not batch inside llama.cpp. Instead, it chooses the replica whose
  * estimated remaining compute/memory bin best fits the incoming request. The
  * strategy is useful as a router-level approximation of max-compute packing:
  * keep hot replicas usefully full while avoiding replicas whose KV/memory bin
  * is already too tight for the request.
  *
- * Budgets are configurable and should be set to match the vLLM context window
+ * Budgets are configurable and should be set to match the llama.cpp context window
  * and hardware capabilities of the deployment.
  */
 public class GreedyBinPackingStrategy implements RoutingStrategy {

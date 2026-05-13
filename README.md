@@ -2,12 +2,12 @@
 
 Adaptive routing and experiment tooling for multi-replica LLM serving.
 
-This repository combines a Java router, replica workers backed by vLLM, a React operations UI, and an experiment harness for comparing routing, prefix-cache reuse, and MELL-style migration decisions under repeatable workloads.
+This repository combines a Java router, replica workers backed by llama.cpp, a React operations UI, and an experiment harness for comparing routing, prefix-cache reuse, and real slot save/restore KV migration under repeatable workloads.
 
 ## What is in the repo
 
 - `router/`: Spring Boot router with strategy selection, admission control, hedging, metrics, and experiment APIs
-- `replica-sim/`: Spring Boot replica worker that fronts a colocated vLLM OpenAI-compatible server
+- `replica-sim/`: Spring Boot replica worker that fronts a colocated llama.cpp server
 - `frontend/`: React UI for chat, replica inspection, admin controls, and experiments
 - `load-tester/`: CLI load generator and batch experiment runner
 - `k8s/`: Kubernetes manifests for router, replicas, Kafka, frontend, and metrics server
@@ -17,8 +17,8 @@ This repository combines a Java router, replica workers backed by vLLM, a React 
 ## Core capabilities
 
 - multiple routing strategies, including cache-affinity, least-queue, intelligent, `mell`, and `mell-bin-pack`
-- vLLM OpenAI-compatible completions, `/metrics` polling, and prefix-cache reset
-- MELL migration accounting gated on real vLLM KV-transfer capability metadata
+- llama.cpp slot scheduling, `/slots` polling, and prefix-cache reset
+- real MELL-style KV migration using llama.cpp slot save/restore and router-mediated file copy
 - repeatable experiment runs with CSV export and UI visualizations
 - publication-style experiment figures with per-chart PNG/PDF export
 - replica self-registration, health polling, and admin drain/enable actions
@@ -30,8 +30,8 @@ This repository combines a Java router, replica workers backed by vLLM, a React 
 
 1. the frontend or a client sends a request to `llm-router`
 2. the router picks a replica using the selected routing strategy
-3. the replica adapter forwards the request to its colocated vLLM server
-4. vLLM serves the request using prefix caching and reports queue/KV metrics
+3. the replica adapter forwards the request to its colocated llama.cpp server
+4. llama.cpp serves the request using slot prefix caching and reports queue/KV metrics
 5. the router and UI surface latency, cache, fairness, and allocation metrics
 
 ### Runtime modes
@@ -44,7 +44,7 @@ This repository combines a Java router, replica workers backed by vLLM, a React 
 ### Prerequisites
 
 - Docker with Compose support
-- Docker with enough disk to pull the vLLM CPU image and small Hugging Face model
+- Docker with enough disk to pull the llama.cpp server image and small Hugging Face GGUF model
 
 ### Run locally
 
@@ -54,7 +54,7 @@ This repository combines a Java router, replica workers backed by vLLM, a React 
    cp .env.example .env
    ```
 
-2. The default model is `Qwen/Qwen2.5-0.5B-Instruct`. Override `VLLM_MODEL_ID` in `.env` if needed.
+2. The default model is `Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M`. Override `LLAMA_MODEL_ID` in `.env` if needed.
 
 3. Start the stack:
 
@@ -73,11 +73,11 @@ This repository combines a Java router, replica workers backed by vLLM, a React 
    docker compose --profile observability up --build
    ```
 
-### vLLM model settings
+### llama.cpp model settings
 
-The default stack starts one `vllm/vllm-openai-cpu` process per replica with `VLLM_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct`.
+The default stack starts one `ghcr.io/ggml-org/llama.cpp:server` process per replica with `LLAMA_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M`.
 
-Set `VLLM_KV_TRANSFER_ENABLED=true` only when the vLLM endpoint is a real KV-transfer-capable deployment, such as a disaggregated prefill setup with a supported connector. Plain vLLM prefix caching is not cross-replica KV migration.
+Each llama.cpp server runs with `--parallel`, `--metrics`, and `--slot-save-path /kv-migrations`. The router performs real cross-replica migration by saving a source slot, copying the saved file through replica APIs, and restoring it on the target.
 
 ## Experiments
 
@@ -141,4 +141,4 @@ Do not edit the example files in place with real credentials. Copy them locally 
 
 ## Current scope
 
-This project is now vLLM-only. It is strongest as an experimentation and systems-evaluation repo for routing, prefix-cache-aware placement, and MELL-style migration decisions around inference replicas. MELL migrations are only counted when a replica advertises `kvTransferEnabled=true`, which should only be enabled for a real vLLM KV-transfer-capable deployment.
+This project now uses llama.cpp for real slot-level KV migration. It is strongest as an experimentation and systems-evaluation repo for routing, prefix-cache-aware placement, bin packing, and MELL-style save/restore migrations around inference replicas.

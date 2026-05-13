@@ -1,9 +1,11 @@
 package com.example.router.routing;
 
 import com.example.router.exception.RouterException;
+import com.example.router.migration.KvMigrationCoordinator;
 import com.example.router.model.InferenceRequest;
 import com.example.router.replica.ReplicaRegistry;
 import com.example.router.replica.ReplicaState;
+import com.example.router.routing.strategies.MELLStrategy;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -35,13 +37,16 @@ public class RoutingEngine {
     private final Map<String, RoutingStrategy> strategies;
     private final ReplicaRegistry registry;
     private final String defaultStrategy;
+    private final KvMigrationCoordinator migrationCoordinator;
 
     public RoutingEngine(Map<String, RoutingStrategy> strategies,
                          ReplicaRegistry registry,
-                         String defaultStrategy) {
+                         String defaultStrategy,
+                         KvMigrationCoordinator migrationCoordinator) {
         this.strategies = strategies;
         this.registry = registry;
         this.defaultStrategy = defaultStrategy;
+        this.migrationCoordinator = migrationCoordinator;
     }
 
     public ReplicaState selectReplica(InferenceRequest request) {
@@ -50,7 +55,8 @@ public class RoutingEngine {
             throw new RouterException.NoHealthyReplicaException();
         }
 
-        RoutingStrategy strategy = resolveStrategy(request);
+        String strategyName = resolveStrategyName(request);
+        RoutingStrategy strategy = resolveStrategy(strategyName);
 
         // Bulkhead: try strategy.select, then atomically check the chosen
         // replica's in-flight count. If at cap, exclude it and re-select.
@@ -58,12 +64,29 @@ public class RoutingEngine {
         Set<String> exhausted = new HashSet<>();
         List<ReplicaState> candidates = healthy;
         for (int attempt = 0; attempt < healthy.size(); attempt++) {
-            ReplicaState chosen = strategy.select(candidates, request);
+            MELLStrategy.Selection mellSelection = null;
+            ReplicaState chosen;
+            if ("mell".equals(strategyName) && strategy instanceof MELLStrategy mellStrategy) {
+                mellSelection = mellStrategy.selectWithDecision(candidates, request);
+                chosen = mellSelection.target();
+            } else {
+                chosen = strategy.select(candidates, request);
+            }
 
             // Atomic compare-then-claim. If two concurrent threads both see
             // "9 in-flight, +1 = 10 OK", at most one of them lands ≤ cap; the
             // other rolls back and retries with this replica excluded.
             if (chosen.tryIncrementActive(MAX_INFLIGHT_PER_REPLICA)) {
+                if (mellSelection != null) {
+                    boolean migrated = false;
+                    if (mellSelection.decision().shouldMigrate()) {
+                        migrated = migrationCoordinator.migrate(
+                                mellSelection.primary(), chosen, request, "mell");
+                    }
+                    ((MELLStrategy) strategy).recordMigrationDecision(mellSelection.decision(), migrated);
+                } else if ("mell-bin-pack".equals(strategyName)) {
+                    migrationCoordinator.migrateBestSource(healthy, chosen, request, "mell-bin-pack");
+                }
                 return chosen;
             }
             exhausted.add(chosen.getId());
@@ -100,7 +123,7 @@ public class RoutingEngine {
         return lq != null ? lq.select(candidates, request) : candidates.get(0);
     }
 
-    private RoutingStrategy resolveStrategy(InferenceRequest request) {
+    private String resolveStrategyName(InferenceRequest request) {
         String strategyName = (request.strategy() != null && !request.strategy().isBlank())
                 ? request.strategy()
                 : defaultStrategy;
@@ -110,7 +133,10 @@ public class RoutingEngine {
         if ("mell-no-migration".equals(strategyName)) {
             strategyName = "intelligent";
         }
+        return strategyName;
+    }
 
+    private RoutingStrategy resolveStrategy(String strategyName) {
         RoutingStrategy strategy = strategies.get(strategyName);
         if (strategy == null) strategy = strategies.get(defaultStrategy);
         if (strategy == null) strategy = strategies.get("intelligent");

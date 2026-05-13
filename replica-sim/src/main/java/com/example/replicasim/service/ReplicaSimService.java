@@ -20,6 +20,8 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
@@ -72,6 +74,12 @@ public class ReplicaSimService {
 
     @Value("${replica.kv-eviction-policy:weighted}")
     private String kvEvictionPolicy;
+
+    @Value("${replica.kv-migration-min-tokens:5}")
+    private int kvMigrationMinTokens;
+
+    @Value("${replica.kv-migration-dir:/kv-migrations}")
+    private String kvMigrationDir;
 
     @Value("${replica.max-queue-size:500}")
     private int maxQueueSize;
@@ -203,6 +211,87 @@ public class ReplicaSimService {
         }
     }
 
+    public KVSlotScheduler.SlotView[] slotViews() {
+        return slotScheduler.snapshotSlots();
+    }
+
+    public KvExportResult exportKv(KvExportRequest request) throws Exception {
+        KVSlotScheduler.SlotAssignment slot = slotScheduler.reserveBestMatchForExport(
+                request.prompt(), Math.max(1, kvMigrationMinTokens));
+        if (slot.slotId() < 0) {
+            throw new IllegalStateException("No exportable slot with matching prefix");
+        }
+        String filename = safeMigrationFilename(request.migrationId());
+        try {
+            String body = mapper.writeValueAsString(Map.of("filename", filename));
+            HttpRequest httpReq = HttpRequest.newBuilder()
+                    .uri(URI.create(llamaUrl + "/slots/" + slot.slotId() + "?action=save"))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body))
+                    .timeout(Duration.ofSeconds(30))
+                    .build();
+            HttpResponse<String> response = httpClient.send(httpReq, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                throw new RuntimeException("llama.cpp slot save returned HTTP " + response.statusCode()
+                        + ": " + response.body());
+            }
+            JsonNode node = mapper.readTree(response.body());
+            double saveMs = node.path("timings").path("save_ms").asDouble(0.0);
+            int nSaved = node.path("n_saved").asInt(slot.estimatedCachedTokens());
+            long nWritten = node.path("n_written").asLong(0);
+            log.info("Exported KV slot={} file={} nSaved={} written={} saveMs={:.1f}",
+                    slot.slotId(), filename, nSaved, nWritten, saveMs);
+            return new KvExportResult(request.migrationId(), filename, slot.slotId(),
+                    nSaved, nWritten, saveMs, slot.estimatedCachedTokens());
+        } finally {
+            slotScheduler.releaseReservation(slot.slotId());
+        }
+    }
+
+    public KvImportResult importKv(KvImportRequest request) throws Exception {
+        KVSlotScheduler.SlotAssignment slot = slotScheduler.reserveForRestore(request.prompt());
+        if (slot.slotId() < 0) {
+            throw new IllegalStateException("No target slot available for restore");
+        }
+        String filename = safeMigrationFilename(request.filename());
+        try {
+            String body = mapper.writeValueAsString(Map.of("filename", filename));
+            HttpRequest httpReq = HttpRequest.newBuilder()
+                    .uri(URI.create(llamaUrl + "/slots/" + slot.slotId() + "?action=restore"))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body))
+                    .timeout(Duration.ofSeconds(30))
+                    .build();
+            HttpResponse<String> response = httpClient.send(httpReq, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                throw new RuntimeException("llama.cpp slot restore returned HTTP " + response.statusCode()
+                        + ": " + response.body());
+            }
+            JsonNode node = mapper.readTree(response.body());
+            int nRestored = node.path("n_restored").asInt(0);
+            long nRead = node.path("n_read").asLong(0);
+            double restoreMs = node.path("timings").path("restore_ms").asDouble(0.0);
+            slotScheduler.markRestored(slot.slotId(), request.prompt(), nRestored);
+            log.info("Imported KV slot={} file={} nRestored={} read={} restoreMs={:.1f}",
+                    slot.slotId(), filename, nRestored, nRead, restoreMs);
+            return new KvImportResult(request.migrationId(), filename, slot.slotId(),
+                    nRestored, nRead, restoreMs, slot.evicted());
+        } catch (Exception e) {
+            slotScheduler.releaseReservation(slot.slotId());
+            throw e;
+        }
+    }
+
+    public byte[] readMigrationFile(String filename) throws Exception {
+        return Files.readAllBytes(resolveMigrationFile(filename));
+    }
+
+    public void writeMigrationFile(String filename, byte[] bytes) throws Exception {
+        Path path = resolveMigrationFile(filename);
+        Files.createDirectories(path.getParent());
+        Files.write(path, bytes);
+    }
+
     /**
      * Polls llama.cpp /slots endpoint every 500ms to get real KV cache fill.
      * Falls back to -1 if endpoint is unavailable.
@@ -250,7 +339,7 @@ public class ReplicaSimService {
     /**
      * Reads /proc/stat to compute node-wide CPU utilisation. Inside a k8s pod
      * /proc isn't namespaced, so this returns host-level CPU. Good enough since
-     * vLLM/llama.cpp dominates the pod's CPU on a node when busy.
+     * llama.cpp dominates the pod's CPU on a node when busy.
      */
     private void pollNodeCpuFromProcStat() {
         try {
@@ -313,15 +402,9 @@ public class ReplicaSimService {
                 ewmTimeToFirstTokenMs,
                 slotScheduler.evictionPolicyName(),
                 "llama-cpp",          // backend
-                // Advertise KV-transfer support: when MELL migrates a request
-                // to this target, the local KVSlotScheduler probes its 4 slots
-                // for the longest matching cached prefix and routes there →
-                // the "transfer" is real local KV reuse on the target. Not a
-                // cross-replica tensor copy (which llama.cpp doesn't support),
-                // but the routing-level decision still saves prefill cost.
                 true,                 // kvTransferEnabled
-                "llama-cpp-slots",    // kvTransferBackend — slot-based local reuse
-                "target",             // kvTransferRole — every replica can be a migration target
+                "llama-slot-save-restore",
+                "source-target",
                 prefixHitRate,        // prefixCacheHitRate — real, derived from slot reuse
                 cpuUsagePercent       // /proc/stat-derived CPU
         );
@@ -587,8 +670,34 @@ public class ReplicaSimService {
         // Reset the in-memory slot scheduler too
         slotScheduler = new KVSlotScheduler(llamaNumSlots,
                 KVSlotScheduler.EvictionPolicy.from(kvEvictionPolicy));
+        slotScheduler.setTokenCountCache(new TokenCountCache(httpClient, llamaUrl));
         log.info("Cache reset complete for replica {}", replicaId);
     }
+
+    private static String safeMigrationFilename(String raw) {
+        String value = raw == null || raw.isBlank() ? java.util.UUID.randomUUID().toString() : raw;
+        value = value.replaceAll("[^A-Za-z0-9._-]", "_");
+        return value.endsWith(".bin") ? value : value + ".bin";
+    }
+
+    private Path resolveMigrationFile(String raw) {
+        String filename = safeMigrationFilename(raw);
+        Path root = Path.of(kvMigrationDir).toAbsolutePath().normalize();
+        Path path = root.resolve(filename).normalize();
+        if (!path.startsWith(root)) {
+            throw new IllegalArgumentException("Invalid migration filename");
+        }
+        return path;
+    }
+
+    public record KvExportRequest(String migrationId, String prompt) {}
+    public record KvExportResult(String migrationId, String filename, int sourceSlotId,
+                                 int nSaved, long nWritten, double saveMs,
+                                 int estimatedCachedTokens) {}
+    public record KvImportRequest(String migrationId, String filename, String prompt) {}
+    public record KvImportResult(String migrationId, String filename, int targetSlotId,
+                                 int nRestored, long nRead, double restoreMs,
+                                 boolean evicted) {}
 
     private record PendingRequest(
             InferenceRequest request,

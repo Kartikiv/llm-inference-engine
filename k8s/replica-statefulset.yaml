@@ -67,6 +67,8 @@ spec:
             - --port
             - "8080"
             - --metrics       # exposes Prometheus /metrics
+            - --slot-save-path
+            - /kv-migrations
             - -t              # threads
             - "3"             # leaves 1 vCPU for the replica sidecar + OS
           env:
@@ -75,6 +77,8 @@ spec:
           volumeMounts:
             - name: model-cache
               mountPath: /models
+            - name: kv-migrations
+              mountPath: /kv-migrations
           ports:
             - containerPort: 8080
           resources:
@@ -127,6 +131,8 @@ spec:
               value: "4"
             - name: KV_EVICTION_POLICY
               value: "weighted"
+            - name: KV_MIGRATION_DIR
+              value: "/kv-migrations"
             - name: KAFKA_BOOTSTRAP_SERVERS
               value: "kafka-0.kafka:9092"
             - name: KAFKA_ENABLED
@@ -157,6 +163,9 @@ spec:
               # grew past it during normal polling. 768Mi gives ~256Mi headroom
               # for direct buffers, metaspace, and thread stacks.
               memory: "768Mi"
+          volumeMounts:
+            - name: kv-migrations
+              mountPath: /kv-migrations
           readinessProbe:
             httpGet:
               path: /health
@@ -186,6 +195,8 @@ spec:
           hostPath:
             path: /var/cache/llama-cpp
             type: DirectoryOrCreate
+        - name: kv-migrations
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

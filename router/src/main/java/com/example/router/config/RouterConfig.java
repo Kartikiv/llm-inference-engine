@@ -1,6 +1,7 @@
 package com.example.router.config;
 
 import com.example.router.replica.ReplicaRegistry;
+import com.example.router.migration.KvMigrationCoordinator;
 import com.example.router.routing.AdaptiveWeightTuner;
 import com.example.router.routing.RoutingEngine;
 import com.example.router.routing.RoutingStrategy;
@@ -88,8 +89,9 @@ public class RouterConfig {
     public RoutingEngine routingEngine(
             Map<String, RoutingStrategy> strategies,
             ReplicaRegistry registry,
-            RouterProperties props
+            RouterProperties props,
+            KvMigrationCoordinator migrationCoordinator
     ) {
-        return new RoutingEngine(strategies, registry, props.defaultStrategy());
+        return new RoutingEngine(strategies, registry, props.defaultStrategy(), migrationCoordinator);
     }
 }

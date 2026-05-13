@@ -12,7 +12,7 @@ The repository no longer tracks host IPs, SSH key paths, or personal aliases. Co
 ### Prerequisites
 
 - Docker with Compose support
-- Docker/Kubernetes nodes with enough disk to pull the vLLM CPU image and small Hugging Face model
+- Docker/Kubernetes nodes with enough disk to pull the llama.cpp server image and small Hugging Face GGUF model
 
 ### Setup
 
@@ -22,7 +22,7 @@ The repository no longer tracks host IPs, SSH key paths, or personal aliases. Co
    cp .env.example .env
    ```
 
-2. The default model is `Qwen/Qwen2.5-0.5B-Instruct`. Override `VLLM_MODEL_ID` in `.env` if needed.
+2. The default model is `Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M`. Override `LLAMA_MODEL_ID` in `.env` if needed.
 
 3. Start the stack:
 
@@ -43,24 +43,24 @@ The repository no longer tracks host IPs, SSH key paths, or personal aliases. Co
 - Prometheus: `http://localhost:9090` when the `observability` profile is enabled
 - Grafana: `http://localhost:3001` when the `observability` profile is enabled
 
-### vLLM runtime
+### llama.cpp runtime
 
-The local stack starts one `vllm/vllm-openai-cpu` service per replica and sets:
+The local stack starts one `ghcr.io/ggml-org/llama.cpp:server` service per replica and sets:
 
 ```bash
-VLLM_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct
-VLLM_URL=http://vllm-N:8000
-VLLM_MODEL_NAME=local-qwen-small
+LLAMA_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M
+LLAMA_URL=http://llama-N:8080
+LLAMA_NUM_SLOTS=4
 ```
 
-For real MELL migration accounting, `VLLM_KV_TRANSFER_ENABLED=true` should only be set when the target vLLM endpoint is backed by a real KV-transfer connector, such as a disaggregated prefill deployment. Plain vLLM prefix caching is useful, but it is not cross-replica KV migration.
+For real MELL migration, llama.cpp runs with `--slot-save-path /kv-migrations`. The router asks a source replica to save a slot, copies the saved file to the target replica, and asks the target to restore it before forwarding the request.
 
 ## Kubernetes
 
 Kubernetes deployment uses:
 
 - `llm-router` deployment
-- `llm-replica` StatefulSet with a vLLM sidecar per pod
+- `llm-replica` StatefulSet with a llama.cpp sidecar per pod
 - Kafka for the async routing path
 - frontend deployment proxied to the router service
 

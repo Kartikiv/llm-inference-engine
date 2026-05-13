@@ -1,27 +1,28 @@
-x-vllm-common: &vllm-common
-  image: vllm/vllm-openai-cpu:latest
+x-llama-common: &llama-common
+  image: ghcr.io/ggml-org/llama.cpp:server
   command:
-    - --model
-    - ${VLLM_MODEL_ID:-Qwen/Qwen2.5-0.5B-Instruct}
-    - --served-model-name
-    - ${VLLM_MODEL_NAME:-local-qwen-small}
+    - -hf
+    - ${LLAMA_MODEL_ID:-Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M}
+    - -c
+    - "${LLAMA_CTX_SIZE:-4096}"
+    - --parallel
+    - "${LLAMA_NUM_SLOTS:-4}"
     - --host
     - "0.0.0.0"
     - --port
-    - "8000"
-    - --max-model-len
-    - "${VLLM_MAX_MODEL_LEN:-2048}"
-    - --max-num-seqs
-    - "${VLLM_MAX_NUM_SEQS:-4}"
-    - --enable-prefix-caching
-    - --generation-config
-    - vllm
+    - "8080"
+    - --metrics
+    - --slot-save-path
+    - /kv-migrations
+    - -t
+    - "${LLAMA_THREADS:-3}"
   environment:
-    VLLM_CPU_KVCACHE_SPACE: ${VLLM_CPU_KVCACHE_SPACE:-1}
-    VLLM_CPU_NUM_OF_RESERVED_CPU: ${VLLM_CPU_NUM_OF_RESERVED_CPU:-1}
-    VLLM_SERVER_DEV_MODE: "1"
+    LLAMA_CACHE: /models
+  volumes:
+    - llama-model-cache:/models
+    - kv-migrations:/kv-migrations
   healthcheck:
-    test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2).read()\""]
+    test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health >/dev/null 2>&1 || exit 1"]
     interval: 10s
     timeout: 5s
     retries: 30
@@ -31,27 +32,28 @@ x-replica-env: &replica-env
   MAX_CONCURRENT: "8"
   MAX_QUEUE_SIZE: "500"
   KAFKA_ENABLED: "false"
-  VLLM_MODEL_NAME: ${VLLM_MODEL_NAME:-local-qwen-small}
-  VLLM_KV_TRANSFER_ENABLED: ${VLLM_KV_TRANSFER_ENABLED:-false}
-  VLLM_KV_TRANSFER_BACKEND: ${VLLM_KV_TRANSFER_BACKEND:-none}
-  VLLM_KV_TRANSFER_ROLE: ${VLLM_KV_TRANSFER_ROLE:-none}
+  LLAMA_NUM_SLOTS: ${LLAMA_NUM_SLOTS:-4}
+  KV_EVICTION_POLICY: ${KV_EVICTION_POLICY:-weighted}
+  KV_MIGRATION_DIR: /kv-migrations
   ROUTER_URL: http://llm-router:8080
 
 x-replica-common: &replica-common
   build:
     context: .
     dockerfile: Dockerfile.replica
+  volumes:
+    - kv-migrations:/kv-migrations
   restart: unless-stopped
 
 services:
-  vllm-0:
-    <<: *vllm-common
+  llama-0:
+    <<: *llama-common
 
-  vllm-1:
-    <<: *vllm-common
+  llama-1:
+    <<: *llama-common
 
-  vllm-2:
-    <<: *vllm-common
+  llama-2:
+    <<: *llama-common
 
   replica-0:
     <<: *replica-common
@@ -59,11 +61,11 @@ services:
       <<: *replica-env
       REPLICA_ID: replica-0
       REPLICA_PORT: "8081"
-      VLLM_URL: http://vllm-0:8000
+      LLAMA_URL: http://llama-0:8080
     ports:
       - "8081:8081"
     depends_on:
-      vllm-0:
+      llama-0:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8081/health || exit 1"]
@@ -77,11 +79,11 @@ services:
       <<: *replica-env
       REPLICA_ID: replica-1
       REPLICA_PORT: "8082"
-      VLLM_URL: http://vllm-1:8000
+      LLAMA_URL: http://llama-1:8080
     ports:
       - "8082:8082"
     depends_on:
-      vllm-1:
+      llama-1:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8082/health || exit 1"]
@@ -95,11 +97,11 @@ services:
       <<: *replica-env
       REPLICA_ID: replica-2
       REPLICA_PORT: "8083"
-      VLLM_URL: http://vllm-2:8000
+      LLAMA_URL: http://llama-2:8080
     ports:
       - "8083:8083"
     depends_on:
-      vllm-2:
+      llama-2:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8083/health || exit 1"]
@@ -174,3 +176,5 @@ services:
 
 volumes:
   grafana-data:
+  llama-model-cache:
+  kv-migrations:
